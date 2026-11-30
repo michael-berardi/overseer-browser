@@ -27,7 +27,7 @@ from cli import main as cli_main
 from native_host.protocol import ProtocolError, validate_extension_message
 
 REPO = Path(__file__).resolve().parents[1]
-CURRENT = "0.11.3"
+CURRENT = "0.11.4"
 NEXT = "0.12.0"
 
 
@@ -63,7 +63,7 @@ class Sandbox(unittest.TestCase):
 class VersionTests(unittest.TestCase):
     def test_only_strictly_newer_stable_versions_count(self) -> None:
         self.assertTrue(updates.is_newer(NEXT, CURRENT))
-        self.assertTrue(updates.is_newer("v0.11.4", CURRENT))
+        self.assertTrue(updates.is_newer("v0.11.5", CURRENT))
         self.assertTrue(updates.is_newer("0.11.10", "0.11.9"))
         self.assertFalse(updates.is_newer(CURRENT, CURRENT))
         self.assertFalse(updates.is_newer("0.10.17", CURRENT))
@@ -159,7 +159,7 @@ class NoticeTests(Sandbox):
         self.release()
         self.available()
         self.assertEqual(updates.notice(CURRENT, self.env, now=10.0), [
-            "overseer-browser 0.12.0 available (you have 0.11.3) · run: overseer-browser update",
+            "overseer-browser 0.12.0 available (you have 0.11.4) · run: overseer-browser update",
             "turn on automatic updates: overseer-browser update --auto on · skip: overseer-browser update --skip",
         ])
         self.assertEqual(updates.notice(CURRENT, self.env, now=10.0 + 3_600), [])
@@ -201,7 +201,7 @@ class NoticeTests(Sandbox):
             cli_main._after_command("tabs", True, False, dict(self.env, NO_COLOR="1"))
         self.assertEqual(out.getvalue(), "")
         self.assertEqual(err.getvalue().splitlines()[0],
-                         "overseer-browser 0.12.0 available (you have 0.11.3) · run: overseer-browser update")
+                         "overseer-browser 0.12.0 available (you have 0.11.4) · run: overseer-browser update")
         self.assertEqual(len(err.getvalue().splitlines()), 2)
 
     def test_emit_dims_only_the_second_line_on_a_terminal(self) -> None:

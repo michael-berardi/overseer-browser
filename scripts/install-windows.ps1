@@ -126,17 +126,6 @@ foreach ($Key in $RegistryKeys) {
   Set-Item -Path $Key -Value $ManifestPath
 }
 
-# pareto-legacy: remove after 2027-08-23. One-time migration off the pre-rebrand native host name:
-# the new keys above are written first, then the old keys are removed and each removal is reported.
-$LegacyHostName = 'com.imploselabs.overseer_browser' # pareto-legacy
-foreach ($Browser in @('Google\Chrome', 'Microsoft\Edge', 'BraveSoftware\Brave')) {
-  $LegacyKey = "HKCU:\Software\$Browser\NativeMessagingHosts\$LegacyHostName"
-  if (Test-Path -LiteralPath $LegacyKey) {
-    Remove-Item -LiteralPath $LegacyKey -Recurse -Force
-    Write-Host "Migrated native messaging host to com.paretocybernetics.overseer_browser; removed legacy registry key: $LegacyKey"
-  }
-}
-
 Write-Host "Load unpacked extension directory: $ExtensionDir"
 Write-Host "Native host launcher: $HostLauncher"
 Write-Host "CLI launcher: $CliLauncher"

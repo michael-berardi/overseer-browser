@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.11.4 — 2026-11-30
+
+- Retire the legacy pre-rebrand native messaging host migration shim and fix macOS uninstall cleanup so only `com.paretocybernetics.overseer_browser` is registered, checked, and removed.
+
 ## 0.11.3 - 2026-11-27
 
 - Privacy: README's Privacy section stays short and links to `PRIVACY.md`, which now lists every local write with its path, contents, lifetime and cleanup, including the update state, the automatic-update log, the update rollback copy (`~/.overseer-browser/previous`), installer temp and staging folders, runtime trees, `host.log`, `agent-v1/chrome.log`, OS-temp outputs and kept evidence.

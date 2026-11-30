@@ -28,10 +28,6 @@ CLI_FALLBACK="$CLI_DIR/overseer-browser"
 TOKEN_PATH="$APP_SUPPORT/token"
 MANIFEST="$HOME/Library/Application Support/Google/Chrome/NativeMessagingHosts/com.paretocybernetics.overseer_browser.json"
 TESTING_MANIFEST="$HOME/Library/Application Support/Google/Chrome for Testing/NativeMessagingHosts/com.paretocybernetics.overseer_browser.json"
-# pareto-legacy: remove after 2027-08-23. Pre-rebrand native host name; install migrates away from it and uninstall sweeps it.
-LEGACY_HOST_NAME="com.imploselabs.overseer_browser" # pareto-legacy
-LEGACY_MANIFEST="$HOME/Library/Application Support/Google/Chrome/NativeMessagingHosts/$LEGACY_HOST_NAME.json"
-EXTENSION_VERSION="$(sed -n 's/.*"version": "\([0-9.]*\)".*/\1/p' "$ROOT/extension/package.json" | head -1)"
 CHROME_EXTENSIONS_PAGE="chrome://extensions"
 
 say() { printf '%s\n' "$*"; }
@@ -135,7 +131,6 @@ prune_old_runtimes() {
   for dir in "Google/Chrome" "Google/Chrome for Testing" "Chromium" "BraveSoftware/Brave-Browser" "Microsoft Edge"; do
     references+=(
       "$HOME/Library/Application Support/$dir/NativeMessagingHosts/com.paretocybernetics.overseer_browser.json"
-      "$HOME/Library/Application Support/$dir/NativeMessagingHosts/$LEGACY_HOST_NAME.json"
     )
     for prefs in "$HOME/Library/Application Support/$dir"/*/Preferences "$HOME/Library/Application Support/$dir"/*/"Secure Preferences"; do
       if [ -f "$prefs" ]; then references+=("$prefs"); fi
@@ -265,53 +260,9 @@ publish_manifest() {
 # An operator-authorized relay for the everyday Chrome (README: operator relay) registers its own launcher.
 # Updating must keep that registration and move the launcher to the new runtime; publishing the generic
 # manifest would silently disconnect the operator's Chrome at its next extension reload.
-# The registration may still sit in the pre-rebrand manifest on the first update after the rename.
 relay_registered() {
-  local candidate
-  [ -f "$RELAY_PATH" ] || return 1
-  for candidate in "$MANIFEST" "$LEGACY_MANIFEST"; do
-    [ -f "$candidate" ] || continue
-    if "$PYTHON" -I -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1])).get("path") == sys.argv[2] else 1)' "$candidate" "$RELAY_PATH"; then
-      return 0
-    fi
-  done
-  return 1
-}
-
-# One-time migration to com.paretocybernetics.overseer_browser (pareto-legacy: remove after 2027-08-23).
-# An extension still running pre-rebrand code connects under the old host name until someone clicks Reload in
-# chrome://extensions, so until that extension reports this version the old name stays registered as a bridge
-# to the same host. The first update after the reload removes every pre-rebrand manifest (Chrome, Chrome for
-# Testing, Chromium, Brave, Edge) and reports each removal.
-loaded_extension_current() {
-  local loaded="${OVERSEER_BROWSER_LOADED_EXTENSION_VERSION:-}"
-  if [ -z "$loaded" ]; then
-    loaded="$("$CLI_FALLBACK" status --raw-json 2>/dev/null | "$PYTHON" -I -c '
-import json, sys
-try:
-    print((json.load(sys.stdin).get("extension") or {}).get("extension_version") or "")
-except ValueError:
-    print("")
-' 2>/dev/null || true)"
-  fi
-  [ -n "$loaded" ] || return 1
-  "$PYTHON" -I -c 'import sys; v=lambda s: tuple(int(p) for p in s.split(".") if p.isdigit()); sys.exit(0 if v(sys.argv[1]) >= v(sys.argv[2]) else 1)' "$loaded" "$EXTENSION_VERSION"
-}
-
-migrate_legacy_manifests() {
-  local dir legacy
-  for dir in "Google/Chrome" "Google/Chrome for Testing" "Chromium" "BraveSoftware/Brave-Browser" "Microsoft Edge"; do
-    legacy="$HOME/Library/Application Support/$dir/NativeMessagingHosts/$LEGACY_HOST_NAME.json"
-    [ -e "$legacy" ] || [ -L "$legacy" ] || continue
-    if [ "$legacy" = "$LEGACY_MANIFEST" ] && ! loaded_extension_current; then
-      "$PYTHON" -I -c 'import json,sys; m=json.load(open(sys.argv[1])); m["name"]=sys.argv[2]; print(json.dumps(m, indent=2))' \
-        "$MANIFEST" "$LEGACY_HOST_NAME" | atomic_write "$LEGACY_MANIFEST"
-      say "Kept $LEGACY_HOST_NAME registered as a bridge for the extension still loaded in Chrome; click Reload on OverSeer Browser in chrome://extensions, then run overseer-browser update once more to retire it."
-      continue
-    fi
-    rm -f "$legacy"
-    say "Migrated native messaging host to com.paretocybernetics.overseer_browser; removed legacy manifest: $legacy"
-  done
+  [ -f "$RELAY_PATH" ] && [ -f "$MANIFEST" ] || return 1
+  "$PYTHON" -I -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1])).get("path") == sys.argv[2] else 1)' "$MANIFEST" "$RELAY_PATH"
 }
 
 keep_operator_relay() {
@@ -346,7 +297,6 @@ EOF
     publish_manifest "$MANIFEST"
   fi
   publish_manifest "$TESTING_MANIFEST"
-  migrate_legacy_manifests
 }
 
 
@@ -370,8 +320,6 @@ if [ -r "$cli_launcher_path_file" ]; then
 fi
 manifest="$HOME/Library/Application Support/Google/Chrome/NativeMessagingHosts/com.paretocybernetics.overseer_browser.json"
 testing_manifest="$HOME/Library/Application Support/Google/Chrome for Testing/NativeMessagingHosts/com.paretocybernetics.overseer_browser.json"
-# pareto-legacy: remove after 2027-08-23. Pre-rebrand native host name, swept on uninstall.
-legacy_host_name="com.imploselabs.overseer_browser" # pareto-legacy
 source_root_file="$app_support/source-root"
 
 status() {
@@ -398,13 +346,6 @@ uninstall() {
     printf 'Preserved unrelated CLI launcher: %s\n' "$cli_launcher"
   fi
   rm -f "$manifest" "$testing_manifest" "$host_path" "$app_support/token" "$source_root_file" "$cli_launcher_path_file"
-  for dir in "Google/Chrome" "Google/Chrome for Testing" "Chromium" "BraveSoftware/Brave-Browser" "Microsoft Edge"; do
-    legacy="$HOME/Library/Application Support/$dir/NativeMessagingHosts/$legacy_host_name.json"
-    if [ -e "$legacy" ] || [ -L "$legacy" ]; then
-      rm -f "$legacy"
-      printf 'Removed legacy native host manifest: %s\n' "$legacy"
-    fi
-  done
   rm -rf "$app_support/native_host" "$app_support/cli" "$app_support/scripts"
   printf 'Removed native host and manifest\n'
 }
@@ -570,9 +511,6 @@ uninstall() {
     say "Preserved unrelated CLI launcher: $CLI_LAUNCHER"
   fi
   rm -f "$MANIFEST" "$TESTING_MANIFEST" "$HOST_PATH" "$TOKEN_PATH" "$SOURCE_ROOT_PATH" "$CLI_LAUNCHER_PATH"
-  for dir in "Google/Chrome" "Google/Chrome for Testing" "Chromium" "BraveSoftware/Brave-Browser" "Microsoft Edge"; do
-    rm -f "$HOME/Library/Application Support/$dir/NativeMessagingHosts/$LEGACY_HOST_NAME.json"
-  done
   rm -rf "$HOST_DIR" "$CLI_DIR" "$MANAGER_DIR"
   say "Removed native host and manifest"
   say "If Chrome still shows the extension, remove/reload it from $CHROME_EXTENSIONS_PAGE."

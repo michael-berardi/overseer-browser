@@ -116,33 +116,10 @@ class InstallStagingTests(unittest.TestCase):
                 self.assertFalse(list(home.rglob('.publish-*')))
                 return result
 
-            # pareto-legacy: remove after 2027-08-23. Pre-rebrand installs left old-name manifests that the install must migrate away from.
-            legacy_name = 'com.imploselabs.overseer_browser.json'  # pareto-legacy
-            legacy_dirs = (['Library/Application Support/Google/Chrome', 'Library/Application Support/Google/Chrome for Testing',
-                            'Library/Application Support/Chromium', 'Library/Application Support/Microsoft Edge']
-                           if 'macos' in script else ['config/google-chrome', 'config/chromium', 'config/microsoft-edge'])
-            legacy = [home / d / 'NativeMessagingHosts' / legacy_name for d in legacy_dirs]
-            for stale in legacy:
-                stale.parent.mkdir(parents=True)
-                stale.write_text('{"name": "stale pre-rebrand manifest"}')
             result = install()
             swept['checked'] = True
             shutil.rmtree(fresh_stage)  # the live stage was preserved; drop it before counting runtimes
             self.assertIn('permissions', result.stdout)
-            self.assertIn('removed legacy manifest', result.stdout)
-            if 'macos' in script:
-                # Chrome may still run the pre-rebrand extension: its old name bridges to the new host until reload.
-                bridge = legacy[0]
-                self.assertEqual([stale for stale in legacy if stale.exists()], [bridge], result.stdout)
-                bridged = json.loads(bridge.read_text())
-                current = json.loads((home / legacy_dirs[0] / 'NativeMessagingHosts/com.paretocybernetics.overseer_browser.json').read_text())
-                self.assertEqual(bridged['name'], 'com.imploselabs.overseer_browser')  # pareto-legacy
-                self.assertEqual(bridged['path'], current['path'])
-                self.assertIn('bridge for the extension still loaded', result.stdout)
-                bridge.unlink()
-            else:
-                self.assertFalse([stale for stale in legacy if stale.exists()], result.stdout)
-            self.assertFalse(list(home.rglob(legacy_name)))
             first = next((app / 'runtimes').iterdir())
             snapshot = {str(p.relative_to(first)): hashlib.sha256(p.read_bytes()).hexdigest()
                         for p in first.rglob('*') if p.is_file()}
@@ -178,8 +155,7 @@ class InstallStagingTests(unittest.TestCase):
             self.assertEqual(snapshot, after)
             if relay:
                 self.check_operator_relay_survives_update(app, home, install, built)
-                self.check_operator_relay_migrates_from_legacy_manifest(app, home, install, built, env)
-                self.check_installed_manager_uninstall_sweeps_legacy_manifests(app, home, env, base)
+                self.check_installed_manager_uninstall(app, home, env, base)
 
     def check_operator_relay_survives_update(self, app, home, install, built):
         chrome = home / 'Library/Application Support/Google/Chrome/NativeMessagingHosts/com.paretocybernetics.overseer_browser.json'
@@ -203,39 +179,15 @@ class InstallStagingTests(unittest.TestCase):
         testing = home / 'Library/Application Support/Google/Chrome for Testing/NativeMessagingHosts/com.paretocybernetics.overseer_browser.json'
         self.assertEqual(json.loads(testing.read_text())['path'], str(app / 'overseer-browser-native-host'))
 
-    def check_operator_relay_migrates_from_legacy_manifest(self, app, home, install, built, env):
-        # pareto-legacy: remove after 2027-08-23. First update after the rename: the relay registration still sits in the old-name manifest.
-        nm = home / 'Library/Application Support/Google/Chrome/NativeMessagingHosts'
-        chrome = nm / 'com.paretocybernetics.overseer_browser.json'
-        old = nm / 'com.imploselabs.overseer_browser.json'  # pareto-legacy
-        relay = app / 'overseer-browser-operator-relay'
-        registered = json.loads(chrome.read_text())
-        self.assertEqual(registered['path'], str(relay))
-        chrome.unlink()
-        old.write_text(json.dumps(registered))  # pareto-legacy
-        (built / 'background.js').write_text('// legacy relay-era synthetic build')
-        result = install()
-        self.assertEqual(json.loads(chrome.read_text())['path'], str(relay), result.stdout)
-        # The loaded extension still uses the old name, so the old name bridges to the relay until Reload.
-        self.assertEqual(json.loads(old.read_text())['path'], str(relay), result.stdout)  # pareto-legacy
-        env['OVERSEER_BROWSER_LOADED_EXTENSION_VERSION'] = '999.0.0'  # reloaded extension, at least this build
-        (built / 'background.js').write_text('// reloaded synthetic build')
-        result = install()
-        env.pop('OVERSEER_BROWSER_LOADED_EXTENSION_VERSION')
-        self.assertEqual(json.loads(chrome.read_text())['path'], str(relay), result.stdout)
-        self.assertFalse(old.exists(), result.stdout)  # pareto-legacy
-
-    def check_installed_manager_uninstall_sweeps_legacy_manifests(self, app, home, env, cwd):
-        # pareto-legacy: remove after 2027-08-23. The installed manager is generated text and carries its own sweep.
-        nm = home / 'Library/Application Support/Google/Chrome for Testing/NativeMessagingHosts'
-        old = nm / 'com.imploselabs.overseer_browser.json'  # pareto-legacy
-        old.write_text('{}')  # pareto-legacy
+    def check_installed_manager_uninstall(self, app, home, env, cwd):
+        # The installed manager is generated text under `set -eu`; run it end to end.
         result = subprocess.run(['sh', str(app / 'scripts/manage-macos.sh'), 'uninstall'], env=env, cwd=cwd,
                                 text=True, capture_output=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertFalse(old.exists(), result.stdout)  # pareto-legacy
-        self.assertIn('Removed legacy native host manifest', result.stdout)
+        self.assertIn('Removed native host and manifest', result.stdout)
         self.assertFalse(list(home.rglob('com.paretocybernetics.overseer_browser.json')), result.stdout)
+        self.assertFalse((app / 'overseer-browser-native-host').exists(), result.stdout)
+        self.assertFalse((app / 'native_host').exists(), result.stdout)
 
     def test_macos_staging(self):
         self.exercise('manage-macos.sh', relay=True)
