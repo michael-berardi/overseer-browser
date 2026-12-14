@@ -1,6 +1,15 @@
 # OverSeer Browser
 
-<img src="extension/public/icon-128.png" alt="OverSeer Browser icon" width="112" />
+<img src="extension/public/icon-128.png" alt="OverSeer Browser icon" width="96" />
+
+[![Latest release](https://img.shields.io/github/v/release/michael-berardi/overseer-browser?style=flat-square&label=release)](https://github.com/michael-berardi/overseer-browser/releases/latest)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green?style=flat-square)](LICENSE)
+[![Platform](https://img.shields.io/badge/platform-macOS%20%C2%B7%20Linux%20%C2%B7%20Windows-555?style=flat-square)](#install)
+[![Chromium](https://img.shields.io/badge/Chromium-JSON_CLI-3178C6?style=flat-square)](#first-session)
+
+**Give every coding agent its own isolated Chromium window — your personal tabs stay yours.**
+
+[Install](#install) · [First session](#first-session) · [Privacy](#privacy) · [Reference](#reference)
 
 Control Chromium from a CLI that returns JSON. Built for local scripts and
 coding agents: an extension and Python native host handle browser commands,
@@ -10,10 +19,6 @@ Sessions use dedicated agent windows in a separate Chrome for Testing profile.
 You can also explicitly lend tabs from an everyday browser. Session keys route
 commands, but are not security credentials: sessions share cookies and site
 permissions within the dedicated profile.
-
-[![Release](https://img.shields.io/github/v/release/michael-berardi/overseer-browser?label=release)](https://github.com/michael-berardi/overseer-browser/releases/latest)
-[![MIT License](https://img.shields.io/github/license/michael-berardi/overseer-browser)](LICENSE)
-![Platforms](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey)
 
 ## Install
 
@@ -81,6 +86,8 @@ Use refs returned by `observe` for actions such as `click osr-12`.
 Use a distinct `--session KEY` or `OVERSEER_BROWSER_SESSION` for each concurrent
 agent. Video recording requires a fresh approval click in the extension popup.
 
+If OverSeer Browser kept agent browser QA out of your own tabs, starring the repo helps others find it. Rough edges → [open an issue](https://github.com/michael-berardi/overseer-browser/issues).
+
 ## Privacy
 
 - Nothing is sent to us: no account, telemetry, analytics or cloud control plane.
@@ -119,5 +126,9 @@ POSIX shell to skip registry audit/funding requests. See
 ## License
 
 [MIT](LICENSE). [Third-party notices](THIRD_PARTY_NOTICES.txt).
+
+---
+
+**Works well with** [UltraTerm Computer Use](https://github.com/michael-berardi/ultraterm-computer-use) (local desktop automation) · [Rusty Mirror](https://github.com/michael-berardi/rusty-mirror) (Tauri testing twin) · [Carl](https://github.com/michael-berardi/carl) (agent bot gateway) · [All projects →](https://github.com/michael-berardi)
 
 Part of [Pareto Cybernetics](https://paretocybernetics.com/projects/overseer-browser/): free, private, open-source tools for working with AI agents.
