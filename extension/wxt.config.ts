@@ -9,19 +9,18 @@ export default defineConfig({
     name: 'OverSeer Browser',
     short_name: 'OverSeer',
     description: 'Local-first Chromium browser automation.',
-    version: '0.11.5',
+    version: '0.11.6',
     key: publicKey,
     permissions: ['activeTab', 'tabCapture', 'offscreen', 'alarms', 'nativeMessaging', 'storage', 'scripting', 'tabs', 'userScripts', 'windows'],
     // '<all_urls>' in host_permissions is required for the dedicated
     // isolated agent instance: userScripts.execute and captureVisibleTab
     // need the origin scope, and the isolated browser is agent-sovereign.
     host_permissions: ['<all_urls>', 'https://meet.google.com/*', 'https://zoom.us/*', 'https://*.zoom.us/*'],
-    // '<all_urls>' is the only optional grant Chrome's captureVisibleTab
-    // accepts for screenshots; the wildcard pair remains for scoped
-    // per-origin grants and for legacy unlimited grants issued before 0.2.0.
+    // Omit redundant optional_host_permissions: '<all_urls>', 'http://*/*',
+    // and 'https://*/*' are already covered by required host_permissions above
+    // (Chrome flags and drops them if duplicated in optional_host_permissions).
     // Chrome forbids optional debugger permission. Installation permission
     // remains undeclared pending separate operator approval.
-    optional_host_permissions: ['<all_urls>', 'http://*/*', 'https://*/*'],
     icons: {
       16: 'icon-16.png',
       32: 'icon-32.png',

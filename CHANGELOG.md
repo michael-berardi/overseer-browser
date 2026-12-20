@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.11.6 — 2026-12-19
+
+- Remove redundant `optional_host_permissions` (`<all_urls>`, `http://*/*`, `https://*/*`) from the MV3 manifest because required `host_permissions` already includes `<all_urls>`, eliminating Chrome's three redundant-permission errors on `chrome://extensions`.
+
 ## 0.11.5 — 2026-12-19
 
 - Add `--user-window`, `--focus` / `--no-focus`, and `tabs focus [TAB_ID]` support for `sessions start`, `tabs create`, `open`, and `navigate`.
