@@ -33,7 +33,7 @@ except ImportError:
     from cli.runtime_discovery import find_active_runtime
 from cli import evidence, recording, dom_query, temp_outputs, updates
 
-CLI_VERSION = "0.11.4"
+CLI_VERSION = "0.11.5"
 MAX_UPLOAD_BYTES = 8 * 1024 * 1024
 MAX_UPLOAD_CHUNKS = 32
 MAX_UPLOAD_FILES = 16
@@ -92,16 +92,17 @@ CLI_USAGE = {
     "update": "update [--check | --skip | --auto on|off|status | --auto-check on|off | --rollback]",
     "uninstall": "uninstall", "refresh-extension": "refresh-extension",
     "help": "help [COMMAND [ACTION]]",
-    "sessions": "sessions start [NAME] [--mobile [--width PX] [--height PX]] | stop | list",
-    "sessions start": "sessions start [NAME] [--mobile [--width PX] [--height PX]]",
+    "sessions": "sessions start [NAME] [--mobile [--width PX] [--height PX]] [--user-window] | stop | list",
+    "sessions start": "sessions start [NAME] [--mobile [--width PX] [--height PX]] [--user-window]",
     "sessions stop": "sessions stop", "sessions list": "sessions list",
     "windows": "windows resize WIDTH HEIGHT [LEFT TOP]",
     "windows resize": "windows resize WIDTH HEIGHT [LEFT TOP]",
-    "tabs": "tabs list | create [URL] | select|close|borrow|return TAB_ID",
-    "tabs list": "tabs list", "tabs create": "tabs create [URL]",
+    "tabs": "tabs list | create [URL] [--user-window] [--focus] | focus [TAB_ID] | select|close|borrow|return TAB_ID",
+    "tabs list": "tabs list", "tabs create": "tabs create [URL] [--user-window] [--focus]",
+    "tabs focus": "tabs focus [TAB_ID]",
     "tabs select": "tabs select TAB_ID", "tabs close": "tabs close TAB_ID",
     "tabs borrow": "tabs borrow TAB_ID", "tabs return": "tabs return TAB_ID",
-    "open": "open URL", "close": "close", "navigate": "navigate URL",
+    "open": "open URL [--user-window] [--focus]", "close": "close", "navigate": "navigate URL [--user-window] [--focus]",
     "back": "back", "forward": "forward", "reload": "reload",
     "snapshot": "snapshot", "observe": "observe [--changes]",
     "click": "click REF", "hover": "hover REF", "fill": "fill REF VALUE",
@@ -136,7 +137,10 @@ _GLOBAL_OPTIONS = {
     "--max-nodes": 1, "--wait-until": 1,
 }
 _COMMAND_OPTIONS = {
-    "sessions start": {"--mobile", "--width", "--height"},
+    "sessions start": {"--mobile", "--width", "--height", "--user-window"},
+    "tabs create": {"--user-window", "--focus", "--no-focus"},
+    "open": {"--user-window", "--focus", "--no-focus"},
+    "navigate": {"--user-window", "--focus", "--no-focus"},
     "console read": {"--clear"}, "observe": {"--changes"}, "upload": {"--via"},
     "update": {"--check", "--skip", "--auto", "--auto-check", "--rollback"},
     "wait": {"--ready", "--absent", "--url", "--text", "--selector", "--state", "--stable", "--timeout-ms"},
@@ -209,11 +213,14 @@ def _split_opaque_operand(raw: list[str]) -> tuple[list[str], tuple[int, str] | 
                 operand_index = index
                 if operand_index >= len(raw):
                     return raw, None
-                operand = raw[operand_index]
-                if operand == "--":
-                    if operand_index + 2 != len(raw):
+                probe = operand_index
+                while probe < len(raw) and raw[probe] in _GLOBAL_OPTIONS:
+                    probe += 1 + _GLOBAL_OPTIONS[raw[probe]]
+                if probe < len(raw) and raw[probe] == "--":
+                    if probe + 2 != len(raw):
                         raise CLIError("usage", "-- requires exactly one final opaque data operand")
-                    return raw[:operand_index], (slot, raw[operand_index + 1])
+                    return raw[:probe], (slot, raw[probe + 1])
+                operand = raw[operand_index]
                 if slot == 1:
                     return raw[:operand_index] + raw[operand_index + 1:], (slot, operand)
                 return raw, None
@@ -233,7 +240,7 @@ def _command_options(command: str, args: list[str]) -> set[str]:
 
 
 _TAB_TARGETED_COMMANDS = {
-    "dom.query",
+    "dom.query", "tabs.focus",
     "navigate", "back", "forward", "reload", "snapshot", "observe", "wait.for",
     "click", "hover", "fill", "type", "select", "press", "scroll", "evaluate",
     "screenshot.visible", "screenshot.element", "upload",
@@ -271,6 +278,7 @@ _BATCH_COMMANDS = {
     "tabs.list",
     "tabs.create",
     "tabs.select",
+    "tabs.focus",
     "tabs.close",
     "tabs.return",
     "navigate",
@@ -901,8 +909,7 @@ def _command_request(command: str, args: list[str], *,
         _exact(args, 1, "batch JSON")
         return "batch", _parse_batch_payload(args[0])
     if command == "open":
-        _exact(args, 1, "open URL")
-        return "navigate", {"url": args[0]}
+        return "navigate", _url_window_focus_params(args, usage="open URL [--user-window] [--focus]", require_url=True)
     if command in {"snapshot", "observe"}:
         if command == "observe" and args == ["--changes"]:
             return command, {"changes": True}
@@ -919,8 +926,7 @@ def _command_request(command: str, args: list[str], *,
         return "sessions.stop", {}
     if command in {"navigate", "back", "forward", "reload"}:
         if command == "navigate":
-            _exact(args, 1, "navigate URL")
-            return command, {"url": args[0]}
+            return command, _url_window_focus_params(args, usage="navigate URL [--user-window] [--focus]", require_url=True)
         _exact(args, 0, command)
         return command, {}
     if command in {"sessions", "windows", "tabs", "capture"}:
@@ -940,10 +946,12 @@ def _command_request(command: str, args: list[str], *,
                 params["top"] = _integer(rest[3], minimum=-16_384, maximum=16_384)
         elif command == "tabs":
             if action == "create":
+                params = _url_window_focus_params(rest, usage="tabs create [URL] [--user-window] [--focus]", require_url=False)
+            elif action == "focus":
                 if len(rest) > 1:
-                    raise CLIError("usage", "usage: overseer-browser tabs create [URL]")
+                    raise CLIError("usage", "usage: overseer-browser tabs focus [TAB_ID]")
                 if rest:
-                    params = {"url": rest[0]}
+                    params = {"tab_id": _integer(rest[0])}
             elif action == "list":
                 _exact(rest, 0, "tabs list")
             elif action in {"select", "close", "borrow", "return"}:
@@ -1075,17 +1083,48 @@ def _number(value: str) -> int:
     return result
 
 
+def _url_window_focus_params(args: list[str], *, usage: str, require_url: bool) -> dict[str, Any]:
+    params: dict[str, Any] = {}
+    urls: list[str] = []
+    focus: bool | None = None
+    for item in args:
+        if item == "--user-window":
+            params["window"] = "user"
+        elif item == "--focus":
+            if focus is False:
+                raise CLIError("usage", "--focus and --no-focus cannot be combined")
+            focus = True
+        elif item == "--no-focus":
+            if focus is True:
+                raise CLIError("usage", "--focus and --no-focus cannot be combined")
+            focus = False
+        else:
+            urls.append(item)
+    if require_url and len(urls) != 1:
+        raise CLIError("usage", f"usage: overseer-browser {usage}")
+    if not require_url and len(urls) > 1:
+        raise CLIError("usage", f"usage: overseer-browser {usage}")
+    if urls:
+        params["url"] = urls[0]
+    if focus is not None:
+        params["focus"] = focus
+    return params
+
+
 def _session_start_params(args: list[str]) -> dict[str, Any]:
-    """`sessions start [NAME] [--mobile [--width PX] [--height PX]]`; sizes are page viewport CSS pixels."""
-    usage = "usage: overseer-browser sessions start [NAME] [--mobile [--width PX] [--height PX]]"
+    """`sessions start [NAME] [--mobile [--width PX] [--height PX]] [--user-window]`; sizes are page viewport CSS pixels."""
+    usage = "usage: overseer-browser sessions start [NAME] [--mobile [--width PX] [--height PX]] [--user-window]"
     params: dict[str, Any] = {}
     names: list[str] = []
     mobile = False
+    user_window = False
     index = 0
     while index < len(args):
         item = args[index]
         if item == "--mobile":
             mobile = True
+        elif item == "--user-window":
+            user_window = True
         elif item in {"--width", "--height"}:
             index += 1
             if index >= len(args):
@@ -1096,12 +1135,16 @@ def _session_start_params(args: list[str]) -> dict[str, Any]:
         index += 1
     if len(names) > 1:
         raise CLIError("usage", usage)
+    if user_window and mobile:
+        raise CLIError("usage", "--user-window cannot be combined with --mobile")
     if ("width" in params or "height" in params) and not mobile:
         raise CLIError("usage", "--width and --height apply only with --mobile")
     if names:
         params["name"] = names[0]
     if mobile:
         params["mobile"] = True
+    if user_window:
+        params["user_window"] = True
     return params
 
 

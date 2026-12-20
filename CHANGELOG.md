@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.11.5 — 2026-12-19
+
+- Add `--user-window`, `--focus` / `--no-focus`, and `tabs focus [TAB_ID]` support for `sessions start`, `tabs create`, `open`, and `navigate`.
+- Fix CLI `--` opaque data operand parsing when global options (such as `--tab-id`, `--session`, or `--timeout`) appear between the command/ref and `--`, while keeping implicit opaque values (like `fill REF --session` and `type REF --json`) intact.
+
 ## 0.11.4 — 2026-11-30
 
 - Retire the legacy pre-rebrand native messaging host migration shim and fix macOS uninstall cleanup so only `com.paretocybernetics.overseer_browser` is registered, checked, and removed.

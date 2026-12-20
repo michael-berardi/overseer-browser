@@ -47,6 +47,45 @@ class SessionStartOptionsTests(unittest.TestCase):
         failed = {"ok": False, "error": {"code": "window_size_clamped"}}
         self.assertIs(_require_mobile_support("sessions.start", {"mobile": True}, failed), failed)
 
+    def test_user_window_session_start_and_tab_focus_options(self) -> None:
+        self.assertEqual(
+            _command_request("sessions", ["start", "handoff", "--user-window"]),
+            ("sessions.start", {"name": "handoff", "user_window": True}),
+        )
+        self.assertEqual(
+            _command_request("sessions", ["start", "--user-window"]),
+            ("sessions.start", {"user_window": True}),
+        )
+        with self.assertRaises(CLIError) as caught:
+            _command_request("sessions", ["start", "--user-window", "--mobile"])
+        self.assertEqual(caught.exception.code, "usage")
+
+        self.assertEqual(
+            _command_request("open", ["https://example.test", "--user-window"]),
+            ("navigate", {"url": "https://example.test", "window": "user"}),
+        )
+        self.assertEqual(
+            _command_request("open", ["https://example.test", "--focus"]),
+            ("navigate", {"url": "https://example.test", "focus": True}),
+        )
+        self.assertEqual(
+            _command_request("navigate", ["https://example.test", "--user-window", "--no-focus"]),
+            ("navigate", {"url": "https://example.test", "window": "user", "focus": False}),
+        )
+        self.assertEqual(
+            _command_request("tabs", ["create", "https://example.test", "--user-window", "--focus"]),
+            ("tabs.create", {"url": "https://example.test", "window": "user", "focus": True}),
+        )
+        self.assertEqual(
+            _command_request("tabs", ["create", "--user-window"]),
+            ("tabs.create", {"window": "user"}),
+        )
+        self.assertEqual(_command_request("tabs", ["focus"]), ("tabs.focus", {}))
+        self.assertEqual(_command_request("tabs", ["focus", "42"]), ("tabs.focus", {"tab_id": 42}))
+        with self.assertRaises(CLIError) as focus_conflict:
+            _command_request("open", ["https://example.test", "--focus", "--no-focus"])
+        self.assertEqual(focus_conflict.exception.code, "usage")
+
 
 if __name__ == "__main__":
     unittest.main()

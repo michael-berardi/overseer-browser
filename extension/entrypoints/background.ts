@@ -54,7 +54,7 @@ const UPDATE_CHECK_ID = 'update-check-v1';
 const UPDATE_STATUS_REFRESH_MS = 10_000;
 const TAKEOVER_STORAGE_KEY = 'overseer.takeover.requested.v1';
 const BATCHABLE_COMMANDS: ReadonlySet<Command> = new Set([
-  'windows.resize', 'tabs.list', 'tabs.create', 'tabs.select', 'tabs.close', 'tabs.return',
+  'windows.resize', 'tabs.list', 'tabs.create', 'tabs.select', 'tabs.focus', 'tabs.close', 'tabs.return',
   'navigate', 'back', 'forward', 'reload', 'snapshot', 'observe', 'click', 'hover', 'fill',
   'type', 'select', 'press', 'scroll', 'evaluate', 'console.start', 'console.read',
   'console.stop', 'network.read', 'screenshot.visible', 'screenshot.element',
@@ -372,17 +372,18 @@ const COMMAND_PARAM_KEYS: Record<Command | 'debugger.input' | 'debugger.network'
   'debugger.network': ['tab_id', 'action'],
   'debugger.status': ['tab_id'],
   'health.status': ['capabilities_only'],
-  'sessions.start': ['name', 'mobile', 'width', 'height'],
+  'sessions.start': ['name', 'mobile', 'width', 'height', 'user_window'],
   'sessions.stop': [],
   'sessions.list': [],
   'windows.resize': ['width', 'height', 'left', 'top'],
   'tabs.list': [],
-  'tabs.create': ['url', 'wait_until'],
+  'tabs.create': ['url', 'wait_until', 'window', 'focus'],
   'tabs.select': ['tab_id'],
+  'tabs.focus': ['tab_id'],
   'tabs.close': ['tab_id'],
   'tabs.borrow': ['tab_id'],
   'tabs.return': ['tab_id'],
-  navigate: ['tab_id', 'url', 'wait_until'],
+  navigate: ['tab_id', 'url', 'wait_until', 'focus', 'window'],
   back: ['tab_id', 'wait_until'],
   forward: ['tab_id', 'wait_until'],
   reload: ['tab_id', 'wait_until'],
@@ -950,7 +951,7 @@ async function dispatchCommand(request: NativeRequest, state: InflightRequest): 
     }
     return recordCommand(action, sessionKey, tabId, params);
   }
-  if (command === 'sessions.start') return sessionRegistry.start(sessionKey, optionalString(params, 'name'), optionalMobileWindow(params));
+  if (command === 'sessions.start') return sessionRegistry.start(sessionKey, optionalString(params, 'name'), optionalMobileWindow(params), { userWindow: optionalBoolean(params, 'user_window') === true });
   if (command === 'sessions.stop') {
     for (const other of inflight.values()) if (other !== state && other.sessionKey === sessionKey) markCancelled(other);
     try { await recordCommand('clear', sessionKey, -1, {}); } catch { /* peer recorder must not be touched */ }
@@ -961,9 +962,16 @@ async function dispatchCommand(request: NativeRequest, state: InflightRequest): 
   if (command === 'tabs.list') return sessions.listTabs();
   if (command === 'tabs.create') {
     const url = optionalString(params, 'url');
-    if (url === undefined) return sessions.createTab();
+    const windowTarget = optionalWindowTarget(params);
+    const focus = optionalBoolean(params, 'focus');
+    const sessionState = await sessions.requireState();
+    const inUserWindow = windowTarget === 'user' || (windowTarget === undefined && sessionState.userWindow === true);
+    if (inUserWindow) {
+      return createUserWindowTab(sessions, url, params, focus ?? true);
+    }
+    if (url === undefined) return sessions.createTab(undefined, { focus: focus === true });
     if (!isNavigableUrl(url)) throw new DispatchError('invalid_url', 'Only http and https navigation is allowed.');
-    const tab = await sessions.createTab();
+    const tab = await sessions.createTab(undefined, { focus: focus === true });
     if (tab.id === undefined) throw new DispatchError('tab_required', 'Chrome did not return the new tab id.');
     const navigation = await prepareNavigationWait(tab.id, params);
     try {
@@ -975,6 +983,7 @@ async function dispatchCommand(request: NativeRequest, state: InflightRequest): 
     }
   }
   if (command === 'tabs.select') return sessions.selectTab(readInteger(params, 'tab_id', 1));
+  if (command === 'tabs.focus') return sessions.focusTab(optionalTabId(params));
   if (command === 'tabs.close') return sessions.closeTab(readInteger(params, 'tab_id', 1));
   if (command === 'tabs.borrow') return borrowExistingTab(readInteger(params, 'tab_id', 1), sessionKey);
   if (command === 'tabs.return') {
@@ -984,14 +993,52 @@ async function dispatchCommand(request: NativeRequest, state: InflightRequest): 
     return result;
   }
   if (command === 'navigate') {
-    const tabId = await ownedTab(params, state);
     const url = readString(params, 'url', 4_096);
     if (!isNavigableUrl(url)) throw new DispatchError('invalid_url', 'Only http and https navigation is allowed.');
+    const windowTarget = optionalWindowTarget(params);
+    const focus = optionalBoolean(params, 'focus');
+    const sessionState = await sessions.requireState();
+    const requestedTabId = optionalTabId(params);
+    if (requestedTabId === undefined && (windowTarget === 'user' || (sessionState.userWindow === true && sessionState.borrowedTabIds.length === 0))) {
+      let reusableUserTabId: number | undefined;
+      if (sessionState.selectedTabId !== undefined && sessionState.borrowedTabIds.includes(sessionState.selectedTabId) && await sessions.ownsTab(sessionState.selectedTabId)) {
+        reusableUserTabId = sessionState.selectedTabId;
+      } else if (sessionState.userWindow === true && sessionState.borrowedTabIds.length > 0) {
+        for (const candidateId of sessionState.borrowedTabIds) {
+          if (await sessions.ownsTab(candidateId)) {
+            reusableUserTabId = candidateId;
+            break;
+          }
+        }
+      }
+      if (reusableUserTabId === undefined) {
+        return createUserWindowTab(sessions, url, params, focus ?? true);
+      }
+      await assertUserWindowAccess(url);
+      return enqueueTabMutation(reusableUserTabId, async () => {
+        assertNotCancelled(state);
+        await sessions.cleanupTab(reusableUserTabId!);
+        const navigation = await prepareNavigationWait(reusableUserTabId!, params);
+        try {
+          if (focus !== false) await sessions.focusTab(reusableUserTabId!);
+          await browser.tabs.update(reusableUserTabId!, { url });
+          return await navigation.promise;
+        } catch (error) {
+          navigation.cancel();
+          throw error;
+        }
+      });
+    }
+    const tabId = await ownedTab(params, state);
+    if (sessionState.agentWindowId === null || sessionState.borrowedTabIds.includes(tabId)) {
+      await assertUserWindowAccess(url);
+    }
     return enqueueTabMutation(tabId, async () => {
       assertNotCancelled(state);
       await sessions.cleanupTab(tabId);
       const navigation = await prepareNavigationWait(tabId, params);
       try {
+        if (focus === true) await sessions.focusTab(tabId);
         await browser.tabs.update(tabId, { url });
         return await navigation.promise;
       } catch (error) {
@@ -1106,7 +1153,8 @@ async function dispatchCommand(request: NativeRequest, state: InflightRequest): 
       await requireActiveScreenshotTarget(tabId, tab.windowId);
     }
     const rect = command === 'screenshot.element' ? (await runAction(params, { kind: 'element_rect', ref: readString(params, 'ref', 128) }, state) as { left: number; top: number; width: number; height: number }) : undefined;
-    const ownedWindow = tab.windowId === (await sessions.requireState()).agentWindowId;
+    const sessionState = await sessions.requireState();
+    const ownedWindow = sessionState.agentWindowId !== null && tab.windowId === sessionState.agentWindowId;
     return captureScreenshot(tabId, tab.windowId, rect, requestedFormat, () => assertNotCancelled(state), { ownedWindow });
   }
   if (command === 'upload') return runUpload(params, state);
@@ -1171,7 +1219,7 @@ export async function borrowExistingTab(tabId: number, sessionKey?: string): Pro
   const sessions = await sessionRegistry.get(sessionKey);
   const session = await sessions.requireState();
   const tab = await browser.tabs.get(tabId);
-  const existing = session.ownedTabIds.includes(tabId) || session.borrowedTabIds.includes(tabId) || tab.windowId === session.agentWindowId;
+  const existing = session.ownedTabIds.includes(tabId) || session.borrowedTabIds.includes(tabId) || (session.agentWindowId !== null && tab.windowId === session.agentWindowId);
   if (!existing) {
     throw new DispatchError('operator_approval_required', 'Borrowing a normal browser tab requires confirmation in the extension popup.', 'Use the popup to borrow the active tab.');
   }
@@ -1181,7 +1229,8 @@ export async function borrowExistingTab(tabId: number, sessionKey?: string): Pro
 async function isOwnedAgentWindowTab(tabId: number, state: InflightRequest): Promise<boolean> {
   const sessions = await sessionRegistry.get(state.sessionKey);
   const tab = await browser.tabs.get(tabId);
-  return tab.windowId !== undefined && tab.windowId === (await sessions.requireState()).agentWindowId;
+  const agentWindowId = (await sessions.requireState()).agentWindowId;
+  return agentWindowId !== null && tab.windowId !== undefined && tab.windowId === agentWindowId;
 }
 
 /**
@@ -1192,7 +1241,8 @@ async function isOwnedAgentWindowTab(tabId: number, state: InflightRequest): Pro
 async function withVisibleOwnedWindowIfNeeded<T>(tabId: number, state: InflightRequest, work: () => Promise<T>): Promise<T> {
   const sessions = await sessionRegistry.get(state.sessionKey);
   const tab = await browser.tabs.get(tabId);
-  if (tab.windowId === undefined || tab.windowId !== (await sessions.requireState()).agentWindowId || tab.active !== true) return work();
+  const agentWindowId = (await sessions.requireState()).agentWindowId;
+  if (agentWindowId === null || tab.windowId === undefined || tab.windowId !== agentWindowId || tab.active !== true) return work();
   const window = await browser.windows.get(tab.windowId);
   if (window.state !== undefined && window.state !== 'normal') return work();
   assertNotCancelled(state);
@@ -1210,7 +1260,8 @@ async function targetTab(params: Record<string, unknown>, state: InflightRequest
   // Tabs inside the session's own agent window (the dedicated isolated browser)
   // are agent-sovereign: no operator site-access grant is required. Only
   // borrowed tabs from the operator's browser pass through the consent gate.
-  if (tab.windowId !== (await sessions.requireState()).agentWindowId) {
+  const agentWindowId = (await sessions.requireState()).agentWindowId;
+  if (agentWindowId === null || tab.windowId !== agentWindowId) {
     const permissions = await getPermissionState(tab.url);
     if (!permissions.currentOriginAccess) {
       throw new DispatchError('site_access_required', 'This site has not been granted to OverSeer Browser.', 'Open the popup and grant the current site or enable unlimited access.');
@@ -2095,6 +2146,77 @@ function optionalMobileWindow(params: Record<string, unknown>): MobileWindowRequ
   }
   if (params.mobile !== true) throw new DispatchError('invalid_params', 'mobile must be a boolean.');
   return normalizeMobileWindow(optionalInteger(params, 'width'), optionalInteger(params, 'height'));
+}
+
+function optionalBoolean(params: Record<string, unknown>, key: string): boolean | undefined {
+  const value = params[key];
+  if (value === undefined) return undefined;
+  if (typeof value !== 'boolean') throw new DispatchError('invalid_params', `${key} must be a boolean.`);
+  return value;
+}
+
+function optionalWindowTarget(params: Record<string, unknown>): 'agent' | 'user' | undefined {
+  const value = params.window;
+  if (value === undefined) return undefined;
+  if (value === 'agent' || value === 'user') return value;
+  throw new DispatchError('invalid_params', "window must be 'agent' or 'user'.");
+}
+
+async function assertUserWindowAccess(url?: string): Promise<void> {
+  const permissions = await getPermissionState(url);
+  const allowed = url !== undefined ? (permissions.allSiteAccess || permissions.currentOriginAccess) : permissions.allSiteAccess;
+  if (!allowed) {
+    throw new DispatchError(
+      'site_access_required',
+      'Opening or navigating a tab in your browser window requires site access in OverSeer Browser.',
+      'Open the popup and grant this site or enable unlimited access.',
+    );
+  }
+}
+
+async function resolveUserWindowId(): Promise<number | undefined> {
+  const agentIds = await sessionRegistry.agentWindowIds();
+  try {
+    const lastFocused = await browser.windows.getLastFocused?.({ windowTypes: ['normal'] });
+    if (lastFocused?.id !== undefined && lastFocused.type === 'normal' && !agentIds.has(lastFocused.id)) {
+      return lastFocused.id;
+    }
+  } catch {
+    // Fall back to enumerating normal windows.
+  }
+  try {
+    const windows = (await browser.windows.getAll?.({ windowTypes: ['normal'] })) ?? [];
+    const focused = windows.find((win) => win.id !== undefined && win.focused && !agentIds.has(win.id));
+    if (focused?.id !== undefined) return focused.id;
+    const anyNormal = windows.find((win) => win.id !== undefined && !agentIds.has(win.id));
+    return anyNormal?.id;
+  } catch {
+    return undefined;
+  }
+}
+
+async function createUserWindowTab(
+  sessions: Awaited<ReturnType<typeof sessionRegistry.get>>,
+  url: string | undefined,
+  params: Record<string, unknown>,
+  focus: boolean,
+): Promise<chrome.tabs.Tab> {
+  if (url !== undefined && !isNavigableUrl(url)) {
+    throw new DispatchError('invalid_url', 'Only http and https navigation is allowed.');
+  }
+  await assertUserWindowAccess(url);
+  const targetWindowId = await resolveUserWindowId();
+  const tab = await sessions.createTab(undefined, { windowId: targetWindowId, focus, trackAsBorrowed: true });
+  if (url === undefined) return tab;
+  if (tab.id === undefined) throw new DispatchError('tab_required', 'Chrome did not return the new tab id.');
+  const navigation = await prepareNavigationWait(tab.id, params);
+  try {
+    await browser.tabs.update(tab.id, { url });
+    return await navigation.promise;
+  } catch (error) {
+    navigation.cancel();
+    throw error;
+  }
 }
 
 function optionalTabId(params: Record<string, unknown>): number | undefined {

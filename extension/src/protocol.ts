@@ -8,7 +8,7 @@ const ASCII_JSON_RE = /^[\x00-\x7F]*$/;
 
 export const COMMANDS = [
   'health.status', 'sessions.start', 'sessions.stop', 'sessions.list', 'windows.resize',
-  'tabs.list', 'tabs.create', 'tabs.select', 'tabs.close', 'tabs.borrow', 'tabs.return',
+  'tabs.list', 'tabs.create', 'tabs.select', 'tabs.focus', 'tabs.close', 'tabs.borrow', 'tabs.return',
   'navigate', 'back', 'forward', 'reload', 'snapshot', 'observe', 'click', 'hover', 'fill',
   'type', 'select', 'press', 'scroll', 'evaluate', 'screenshot.visible', 'screenshot.element',
   'upload', 'batch', 'console.start', 'console.read', 'console.stop', 'network.start', 'network.stop', 'network.read',

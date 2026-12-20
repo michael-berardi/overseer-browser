@@ -15,7 +15,7 @@ from cli.main import CLI_COMMANDS, CLI_USAGE, CLIError, _command_request, main
 SUBCOMMANDS = {
     "sessions": ("start", "stop", "list"),
     "windows": ("resize",),
-    "tabs": ("list", "create", "select", "close", "borrow", "return"),
+    "tabs": ("list", "create", "focus", "select", "close", "borrow", "return"),
     "console": ("start", "read", "stop"),
     "network": ("start", "stop", "read"),
     "capture": ("start", "stop"),
@@ -161,6 +161,26 @@ class CLIHelpTests(unittest.TestCase):
             self.assertEqual(request.call_args.args, ("fill", {"ref": "osr-1", "value": "-draft"}))
             self.assertEqual(request.call_args.kwargs["session_key"], "fixture")
             self.assertEqual(request.call_args.kwargs["timeout"], 2)
+        with patch.dict(os.environ, {}, clear=True), \
+             patch("cli.main.request_once", return_value={"ok": True}) as request, \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(main(["eval", "--tab-id", "5", "--", "-someExpression"]), 0)
+            self.assertEqual(request.call_args.args, ("evaluate", {"source": "-someExpression", "tab_id": 5}))
+        with patch.dict(os.environ, {}, clear=True), \
+             patch("cli.main.request_once", return_value={"ok": True}) as request, \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(main(["evaluate", "--session", "fixture", "--timeout", "10", "--", "--session"]), 0)
+            self.assertEqual(request.call_args.args, ("evaluate", {"source": "--session"}))
+            self.assertEqual(request.call_args.kwargs["session_key"], "fixture")
+            self.assertEqual(request.call_args.kwargs["timeout"], 10)
+        with patch.dict(os.environ, {}, clear=True), \
+             patch("cli.main.request_once", return_value={"ok": True}) as request, \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(main(["fill", "osr-1", "--tab-id", "5", "--", "--choice"]), 0)
+            self.assertEqual(request.call_args.args, ("fill", {"ref": "osr-1", "value": "--choice", "tab_id": 5}))
+        for argv in (["eval", "--tab-id", "5", "--"], ["eval", "--tab-id", "5", "--", "a", "b"]):
+            with self.subTest(argv=argv):
+                self.assertEqual(self.invoke_read_only(argv, expected_status=2)["error"]["code"], "usage")
         for argv in (["fill", "osr-1", "-draft", "--help"],
                      ["evaluate", "--", "--help"], ["sessions", "start", "--", "--help"]):
             with self.subTest(argv=argv):

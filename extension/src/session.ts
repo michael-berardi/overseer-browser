@@ -28,7 +28,8 @@ export interface ViewportReadback {
 export interface SessionState {
   sessionId: string;
   sessionKey?: string;
-  agentWindowId: number;
+  agentWindowId: number | null;
+  userWindow?: boolean;
   mobile?: MobileWindowRequest;
   ownedTabIds: number[];
   borrowedTabIds: number[];
@@ -68,6 +69,10 @@ export class SessionManager {
   private async loadStoredState(): Promise<void> {
     const stored = (await browser.storage.session.get([this.storageKey]))[this.storageKey];
     if (!isSessionState(stored)) return;
+    if (stored.agentWindowId === null) {
+      this.state = { ...stored, sessionKey: this.sessionKey };
+      return;
+    }
     try {
       await browser.windows.get(stored.agentWindowId);
       this.state = { ...stored, sessionKey: this.sessionKey };
@@ -79,7 +84,7 @@ export class SessionManager {
 
   private async discardClosedAgentWindow(): Promise<void> {
     const checkedState = this.state;
-    if (!checkedState) return;
+    if (!checkedState || checkedState.agentWindowId === null) return;
     try {
       await browser.windows.get(checkedState.agentWindowId);
     } catch {
@@ -117,7 +122,7 @@ export class SessionManager {
 
   private async refreshAgentTabsNow(): Promise<Browser.tabs.Tab[]> {
     const state = this.state;
-    if (!state) return [];
+    if (!state || state.agentWindowId === null) return [];
     const tabs = await browser.tabs.query({ windowId: state.agentWindowId });
     if (this.state?.sessionId !== state.sessionId) return [];
     const ids = tabs.map((tab) => tab.id).filter((id): id is number => id !== undefined);
@@ -140,18 +145,33 @@ export class SessionManager {
     return tabs;
   }
 
-  async start(name?: string, mobile?: MobileWindowRequest): Promise<SessionSummary & { started: boolean; viewport?: ViewportReadback | null }> {
+  async start(name?: string, mobile?: MobileWindowRequest, options?: { userWindow?: boolean }): Promise<SessionSummary & { started: boolean; viewport?: ViewportReadback | null }> {
     return this.serializeLifecycle(async () => {
       await this.load();
       await this.discardClosedAgentWindow();
       const requestedName = normalizeSessionName(name);
+      const requestedUserWindow = options?.userWindow === true;
       const requestedMobile = mobile === undefined ? undefined : normalizeMobileWindow(mobile.width, mobile.height);
+      if (requestedUserWindow && requestedMobile) {
+        throw new SessionError(
+          'invalid_params',
+          'user_window cannot be combined with a mobile Agent Window.',
+          'Start either a --user-window session or a --mobile session.',
+        );
+      }
       if (this.state) {
         if (requestedName !== undefined && this.state.name !== requestedName) {
           throw new SessionError(
             'session_conflict',
             `The active browser session is named ${this.state.name ?? 'unnamed'}.`,
             'Stop the active session before starting one with a different name.',
+          );
+        }
+        if (requestedUserWindow !== Boolean(this.state.userWindow)) {
+          throw new SessionError(
+            'session_conflict',
+            `The active browser session uses ${this.state.userWindow ? 'your browser window' : 'an isolated Agent Window'}.`,
+            'Stop the active session before starting one with a different window mode.',
           );
         }
         if (requestedMobile && (this.state.mobile?.width !== requestedMobile.width || this.state.mobile.height !== requestedMobile.height)) {
@@ -164,6 +184,20 @@ export class SessionManager {
         await this.refreshAgentTabs();
         const existing = { ...this.state, connected: true, started: false };
         return this.state.mobile ? { ...existing, viewport: await this.measureViewport().catch(() => null) } : existing;
+      }
+      if (requestedUserWindow) {
+        this.state = {
+          sessionId: crypto.randomUUID(),
+          sessionKey: this.sessionKey,
+          ...(requestedName === undefined ? {} : { name: requestedName }),
+          agentWindowId: null,
+          userWindow: true,
+          ownedTabIds: [],
+          borrowedTabIds: [],
+          startedAtMs: Date.now(),
+        };
+        await this.persist();
+        return { ...this.state, connected: true, started: true };
       }
       // Never raise or focus the Agent Window: it runs in the operator's own
       // browser and must not take over their screen or keyboard. The titled
@@ -217,10 +251,12 @@ export class SessionManager {
       for (const tabId of new Set([...previous.ownedTabIds, ...previous.borrowedTabIds])) await this.releaseTabBestEffort(tabId);
       this.state = null;
       await this.persist();
-      try {
-        await browser.windows.remove(previous.agentWindowId);
-      } catch {
-        // The operator may have already closed the dedicated window.
+      if (previous.agentWindowId !== null) {
+        try {
+          await browser.windows.remove(previous.agentWindowId);
+        } catch {
+          // The operator may have already closed the dedicated window.
+        }
       }
       return { stopped: true, returnedTabIds: previous.borrowedTabIds };
     });
@@ -250,6 +286,13 @@ export class SessionManager {
 
   async resize(params: { width?: number; height?: number; left?: number; top?: number }): Promise<chrome.windows.Window & { viewport: ViewportReadback | null }> {
     const state = await this.requireState();
+    if (state.agentWindowId === null) {
+      throw new SessionError(
+        'window_resize_forbidden',
+        'A user-window session does not own a dedicated Agent Window to resize.',
+        'Start a normal or --mobile Agent Window session to resize windows.',
+      );
+    }
     const updates: chrome.windows.UpdateInfo = {};
     for (const [key, value] of Object.entries(params)) {
       if (value !== undefined) {
@@ -280,6 +323,7 @@ export class SessionManager {
   private async measureViewport(): Promise<ViewportReadback> {
     const state = this.state;
     if (!state) throw new SessionError('session_required', 'Start a browser session before using this command.');
+    if (state.agentWindowId === null) throw new SessionError('viewport_unreadable', 'A user-window session has no Agent Window to measure.');
     const [activeTab] = await browser.tabs.query({ windowId: state.agentWindowId, active: true });
     if (activeTab?.id === undefined) throw new SessionError('viewport_unreadable', 'The Agent Window has no active tab to measure.');
     return readViewport(activeTab.id, state.agentWindowId);
@@ -298,11 +342,32 @@ export class SessionManager {
     return [...tabs, ...borrowed.filter((tab): tab is Browser.tabs.Tab => tab !== null)];
   }
 
-  async createTab(url?: string): Promise<Browser.tabs.Tab> {
+  async createTab(url?: string, options?: { windowId?: number; focus?: boolean; trackAsBorrowed?: boolean }): Promise<Browser.tabs.Tab> {
     return this.serializeLifecycle(async () => {
       const state = await this.requireState();
       if (url !== undefined && !isNavigableUrl(url)) {
         throw new SessionError('invalid_url', 'Only http and https navigation is allowed.');
+      }
+      if (options?.trackAsBorrowed) {
+        const shouldFocus = options.focus !== false;
+        let tab: Browser.tabs.Tab | undefined;
+        if (options.windowId !== undefined) {
+          tab = await browser.tabs.create({ windowId: options.windowId, url: url ?? 'about:blank', active: true });
+        } else {
+          const created = await browser.windows.create({ focused: shouldFocus, type: 'normal', url: url ?? 'about:blank' });
+          tab = created?.tabs?.[0];
+        }
+        if (tab?.id === undefined) throw new Error('Chrome did not return a tab id.');
+        if (!state.borrowedTabIds.includes(tab.id)) state.borrowedTabIds.push(tab.id);
+        state.selectedTabId = tab.id;
+        await this.persist();
+        if (shouldFocus && tab.windowId !== undefined) {
+          await browser.windows.update(tab.windowId, { focused: true });
+        }
+        return tab;
+      }
+      if (state.agentWindowId === null) {
+        throw new SessionError('invalid_params', 'This session is attached to the user browser window and has no Agent Window.');
       }
       // Chrome opens tabs requested for a popup window in a normal window instead,
       // which would put an Agent tab in the operator's own browser.
@@ -314,6 +379,9 @@ export class SessionManager {
       if (!state.ownedTabIds.includes(tab.id)) state.ownedTabIds.push(tab.id);
       state.selectedTabId = tab.id;
       await this.persist();
+      if (options?.focus === true) {
+        await browser.windows.update(state.agentWindowId, { focused: true });
+      }
       return tab;
     });
   }
@@ -325,6 +393,22 @@ export class SessionManager {
       const tab = await browser.tabs.get(tabId);
       await browser.tabs.update(tabId, { active: true });
       state.selectedTabId = tabId;
+      await this.persist();
+      return { ...tab, active: true };
+    });
+  }
+
+  async focusTab(tabId?: number): Promise<Browser.tabs.Tab> {
+    return this.serializeLifecycle(async () => {
+      const state = await this.requireState();
+      const targetId = tabId ?? (await this.getSelectedTabId());
+      if (!(await this.ownsTab(targetId))) throw new SessionError('tab_not_owned', 'Tab is not owned or borrowed by this session.');
+      const tab = await browser.tabs.get(targetId);
+      await browser.tabs.update(targetId, { active: true });
+      if (tab.windowId !== undefined) {
+        await browser.windows.update(tab.windowId, { focused: true });
+      }
+      state.selectedTabId = targetId;
       await this.persist();
       return { ...tab, active: true };
     });
@@ -363,8 +447,8 @@ export class SessionManager {
       const state = await this.requireState();
       await this.assertTabAvailable?.(tabId);
       const tab = await browser.tabs.get(tabId);
-      if (tab.windowId === state.agentWindowId || state.ownedTabIds.includes(tabId) || state.borrowedTabIds.includes(tabId)) {
-        if (tab.windowId === state.agentWindowId && !state.ownedTabIds.includes(tabId)) state.ownedTabIds.push(tabId);
+      if ((state.agentWindowId !== null && tab.windowId === state.agentWindowId) || state.ownedTabIds.includes(tabId) || state.borrowedTabIds.includes(tabId)) {
+        if (state.agentWindowId !== null && tab.windowId === state.agentWindowId && !state.ownedTabIds.includes(tabId)) state.ownedTabIds.push(tabId);
         state.selectedTabId = tabId;
         await this.persist();
         return tab;
@@ -420,7 +504,7 @@ export class SessionManager {
       return false;
     }
     if (state.borrowedTabIds.includes(tabId)) return true;
-    if (tab.windowId === state.agentWindowId) {
+    if (state.agentWindowId !== null && tab.windowId === state.agentWindowId) {
       if (!state.ownedTabIds.includes(tabId)) {
         state.ownedTabIds.push(tabId);
         await this.persist();
@@ -440,14 +524,17 @@ export class SessionManager {
     if (state.selectedTabId !== undefined && state.borrowedTabIds.includes(state.selectedTabId) && await this.ownsTab(state.selectedTabId)) {
       return state.selectedTabId;
     }
-    const [activeOwnedTab] = await browser.tabs.query({ windowId: state.agentWindowId, active: true });
-    if (activeOwnedTab?.id !== undefined && await this.ownsTab(activeOwnedTab.id)) {
-      if (state.selectedTabId !== activeOwnedTab.id) {
-        state.selectedTabId = activeOwnedTab.id;
-        await this.persist();
+    if (state.agentWindowId !== null) {
+      const [activeOwnedTab] = await browser.tabs.query({ windowId: state.agentWindowId, active: true });
+      if (activeOwnedTab?.id !== undefined && await this.ownsTab(activeOwnedTab.id)) {
+        if (state.selectedTabId !== activeOwnedTab.id) {
+          state.selectedTabId = activeOwnedTab.id;
+          await this.persist();
+        }
+        return activeOwnedTab.id;
       }
-      return activeOwnedTab.id;
     }
+
     if (state.selectedTabId !== undefined && await this.ownsTab(state.selectedTabId)) return state.selectedTabId;
     const tabs = await this.listTabs();
     const fallback = tabs.find((tab) => tab.id !== undefined)?.id;
@@ -582,7 +669,8 @@ function isSessionState(value: unknown): value is SessionState {
   const candidate = value as Partial<SessionState>;
   return typeof candidate.sessionId === 'string' &&
     (candidate.name === undefined || (typeof candidate.name === 'string' && candidate.name.length >= 1 && candidate.name.length <= 64 && !/[\u0000-\u001f\u007f]/.test(candidate.name))) &&
-    Number.isInteger(candidate.agentWindowId) &&
+    (candidate.agentWindowId === null || Number.isInteger(candidate.agentWindowId)) &&
+    (candidate.userWindow === undefined || typeof candidate.userWindow === 'boolean') &&
     Array.isArray(candidate.ownedTabIds) && candidate.ownedTabIds.every((id) => Number.isInteger(id)) &&
     Array.isArray(candidate.borrowedTabIds) && candidate.borrowedTabIds.every((id) => Number.isInteger(id)) &&
     (candidate.selectedTabId === undefined || Number.isInteger(candidate.selectedTabId)) &&

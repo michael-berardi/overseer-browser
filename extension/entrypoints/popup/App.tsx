@@ -21,7 +21,7 @@ type PopupState = {
   takeover_requested: boolean;
   native_error: { code: string; message: string } | null;
   permissions: PermissionState;
-  sessions: Array<{ sessionId: string; sessionKey?: string; name?: string; agentWindowId: number; startedAtMs: number }>;
+  sessions: Array<{ sessionId: string; sessionKey?: string; name?: string; agentWindowId: number | null; userWindow?: boolean; startedAtMs: number }>;
   active_tab: ActiveTab | null;
   update?: UpdateStatus | null;
 };
@@ -325,7 +325,7 @@ export default function App() {
         <select id="session-target" className="button secondary" value={chosenSessionKey} onChange={(event) => setSelectedSessionKey(event.target.value)} disabled={busy || !state.sessions.length}>
           <option value="">Choose a session</option>
           {state.sessions.map((session) => (
-            <option key={session.sessionId} value={session.sessionKey ?? 'default'}>{session.name ?? session.sessionKey ?? 'Legacy session'} · window {session.agentWindowId}</option>
+            <option key={session.sessionId} value={session.sessionKey ?? 'default'}>{session.name ?? session.sessionKey ?? 'Legacy session'} · {session.agentWindowId === null ? 'user window' : `window ${session.agentWindowId}`}</option>
           ))}
         </select>
         <button className="button secondary" type="button" onClick={() => void setActiveBorrowed(!activeTab?.borrowed)} disabled={busy || !activeTab || activeTab.owned || (!activeTab.borrowed && !chosenSessionKey)}>

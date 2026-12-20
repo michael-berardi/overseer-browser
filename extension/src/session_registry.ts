@@ -58,7 +58,7 @@ export class SessionRegistry {
     return result;
   }
 
-  start(value?: string, name?: string, mobile?: MobileWindowRequest): Promise<SessionSummary & { started: boolean; viewport?: ViewportReadback | null }> {
+  start(value?: string, name?: string, mobile?: MobileWindowRequest, options?: { userWindow?: boolean }): Promise<SessionSummary & { started: boolean; viewport?: ViewportReadback | null }> {
     return this.serialize(async () => {
       const key = normalizeSessionKey(value);
       await this.load();
@@ -73,7 +73,7 @@ export class SessionRegistry {
       const manager = existing ?? this.manager(key);
       this.managers.set(key, manager);
       try {
-        return await manager.start(name, mobile);
+        return await manager.start(name, mobile, options);
       } catch (error) {
         if (!(await manager.list()).length) this.managers.delete(key);
         throw error;
@@ -103,7 +103,7 @@ export class SessionRegistry {
     }));
     const other = peers.find((session) => session && (
       session.ownedTabIds.includes(tabId) || session.borrowedTabIds.includes(tabId) ||
-      (tab?.windowId !== undefined && session.agentWindowId === tab.windowId)
+      (tab?.windowId !== undefined && session.agentWindowId !== null && session.agentWindowId === tab.windowId)
     ));
     if (other) throw new SessionError('tab_owned_by_another_session', 'This tab belongs to another browser session. Use your own Agent Window.');
   }
@@ -125,6 +125,11 @@ export class SessionRegistry {
     const active = await this.list();
     if (active.length !== 1) throw new SessionError('session_selection_required', 'Choose the intended session in the popup before borrowing or returning a tab.');
     return this.get(active[0]?.sessionKey);
+  }
+
+  async agentWindowIds(): Promise<Set<number>> {
+    const active = await this.list();
+    return new Set(active.map((session) => session.agentWindowId).filter((id): id is number => id !== null));
   }
 
   async cleanupConsoles(): Promise<void> {
