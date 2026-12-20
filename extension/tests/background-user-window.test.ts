@@ -187,8 +187,8 @@ describe('user-window sessions and tab focus', () => {
     ) as chrome.tabs.Tab;
     expect(opened.windowId).toBe(h.userWindowId);
     expect(opened.url).toBe('https://example.test/start');
-    expect(h.tabsCreate).toHaveBeenCalledWith(expect.objectContaining({ windowId: h.userWindowId, active: true }));
-    expect(h.windowsUpdate).toHaveBeenCalledWith(h.userWindowId, { focused: true });
+    expect(h.tabsCreate).toHaveBeenCalledWith(expect.objectContaining({ windowId: h.userWindowId, active: false }));
+    expect(h.windowsUpdate).not.toHaveBeenCalled();
 
     // Navigating again reuses the opened tab instead of creating another tab.
     const navigated = await h.background.dispatch(
@@ -266,13 +266,15 @@ describe('user-window sessions and tab focus', () => {
     expect(userTab.windowId).not.toBe(started.agentWindowId);
     expect(h.windowsUpdate).toHaveBeenCalledWith(h.userWindowId, { focused: true });
 
-    // Respects focus: false when requested.
+    // Respects focus: false when requested (keeps tab inactive and window unfocused).
     h.windowsUpdate.mockClear();
+    h.tabsCreate.mockClear();
     const quietTab = await h.background.dispatch(
       { version: 1, kind: 'request', request_id: 'c2', session_key: 'mixed', command: 'tabs.create', params: { url: 'https://example.test/bg', window: 'user', focus: false } },
       { cancelled: false },
     ) as chrome.tabs.Tab;
     expect(quietTab.windowId).toBe(h.userWindowId);
+    expect(h.tabsCreate).toHaveBeenCalledWith(expect.objectContaining({ windowId: h.userWindowId, active: false }));
     expect(h.windowsUpdate).not.toHaveBeenCalled();
   });
 });

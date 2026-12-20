@@ -967,7 +967,7 @@ async function dispatchCommand(request: NativeRequest, state: InflightRequest): 
     const sessionState = await sessions.requireState();
     const inUserWindow = windowTarget === 'user' || (windowTarget === undefined && sessionState.userWindow === true);
     if (inUserWindow) {
-      return createUserWindowTab(sessions, url, params, focus ?? true);
+      return createUserWindowTab(sessions, url, params, focus === true);
     }
     if (url === undefined) return sessions.createTab(undefined, { focus: focus === true });
     if (!isNavigableUrl(url)) throw new DispatchError('invalid_url', 'Only http and https navigation is allowed.');
@@ -1012,7 +1012,7 @@ async function dispatchCommand(request: NativeRequest, state: InflightRequest): 
         }
       }
       if (reusableUserTabId === undefined) {
-        return createUserWindowTab(sessions, url, params, focus ?? true);
+        return createUserWindowTab(sessions, url, params, focus === true);
       }
       await assertUserWindowAccess(url);
       return enqueueTabMutation(reusableUserTabId, async () => {

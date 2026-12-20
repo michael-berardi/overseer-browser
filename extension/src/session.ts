@@ -349,10 +349,10 @@ export class SessionManager {
         throw new SessionError('invalid_url', 'Only http and https navigation is allowed.');
       }
       if (options?.trackAsBorrowed) {
-        const shouldFocus = options.focus !== false;
+        const shouldFocus = options.focus === true;
         let tab: Browser.tabs.Tab | undefined;
         if (options.windowId !== undefined) {
-          tab = await browser.tabs.create({ windowId: options.windowId, url: url ?? 'about:blank', active: true });
+          tab = await browser.tabs.create({ windowId: options.windowId, url: url ?? 'about:blank', active: shouldFocus });
         } else {
           const created = await browser.windows.create({ focused: shouldFocus, type: 'normal', url: url ?? 'about:blank' });
           tab = created?.tabs?.[0];
