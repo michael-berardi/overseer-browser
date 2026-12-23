@@ -6,6 +6,8 @@ OverSeer Browser gives each coding agent its own browser window, so your own tab
 
 [Website](https://paretocybernetics.com/projects/overseer-browser/) · [Guide](docs/usage.md) · [Commands](docs/cli.md) · [Releases](https://github.com/michael-berardi/overseer-browser/releases) · [Changelog](CHANGELOG.md)
 
+When an agent uses your everyday browser, windows jump in front of you and tabs change while you work. OverSeer Browser keeps the two of you apart.
+
 Agents use it from the command line to open pages, click, type and take screenshots. It runs a separate copy of Chrome with its own profile. If an agent needs a page you are signed in to, you can lend it that one tab.
 
 ## Install
