@@ -380,6 +380,51 @@ class RuntimePruningSafetyTests(unittest.TestCase):
             self.assertTrue((outside / 'cli').is_dir(), 'a symlinked runtime target was touched')
             self.assertTrue(base.is_dir())
 
+    def hidden_profile(self, script):
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            root, built, env, home, app = prepare_install(script, base)
+            old_stamp = time.time() - 31 * 24 * 60 * 60
+            tree = app / 'runtimes/runtime-maybeloaded'
+            (tree / 'extension').mkdir(parents=True)
+            (tree / 'extension/manifest.json').write_text('{}')
+            for entry in (tree, *tree.rglob('*')):
+                os.utime(entry, (old_stamp, old_stamp))
+            browser = home / ('Library/Application Support/Google/Chrome' if 'macos' in script else 'config/google-chrome')
+            (browser / 'NativeMessagingHosts').mkdir(parents=True, exist_ok=True)
+            profile = browser / 'Default'
+            profile.mkdir()
+            (profile / 'Secure Preferences').write_text(json.dumps({'path': str(tree / 'extension')}))
+            # The installer still writes its manifest there, but may not list the folder.
+            browser.chmod(0o300)
+            try:
+                result = run_install(script, root, base, env)
+            finally:
+                browser.chmod(0o700)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertTrue(tree.is_dir(), 'a runtime that a hidden browser profile loads was pruned')
+            self.assertIn(f'may not read {browser}', result.stdout)
+            # Nothing is hidden or uses the runtime any more: its 30 days start at the last install that could not tell.
+            (profile / 'Secure Preferences').write_text('{}')
+            result = run_install(script, root, base, env)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertNotIn('may not read', result.stdout)
+            self.assertTrue(tree.is_dir(), 'a runtime that could be in use at the previous install was pruned')
+            ledger_path = app / 'runtimes-last-used.json'
+            ledger = json.loads(ledger_path.read_text())
+            ledger_path.write_text(json.dumps({**ledger, tree.name: old_stamp}))
+            if 'macos' in script:  # a browser folder that is no folder hides nothing (the Linux installer makes these folders)
+                (home / 'Library/Application Support/BraveSoftware').write_text('')
+            result = run_install(script, root, base, env)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertFalse(tree.exists(), 'nothing is hidden and 30 days have passed, so it goes')
+
+    def test_macos_prunes_nothing_while_a_browser_profile_is_hidden(self):
+        self.hidden_profile('manage-macos.sh')
+
+    def test_linux_prunes_nothing_while_a_browser_profile_is_hidden(self):
+        self.hidden_profile('install-linux.sh')
+
     def test_macos_never_prunes_loaded_or_symlinked_runtimes(self):
         self.exercise('manage-macos.sh')
 

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.11.8 — 2026-12-22
+
+- An update never prunes an extension folder that Chrome may still load. When macOS does not let the terminal read Chrome's profile, the installer cannot tell which `runtimes/` copy Chrome uses; it took that for "none" and could remove the one in use after 30 days. It now keeps them all, says why, and starts their 30 days again.
+- `refresh-extension` names that cause instead of "no unpacked OverSeer Browser folder is loaded in Chrome", and uses the folder of the last refresh. `docs/install.md` says how to name the folder the first time.
+
 ## 0.11.7 — 2026-12-22
 
 - Tabs in your own Chrome window (`--user-window`) open in the background. `open`, `navigate` and `tabs create` no longer switch to the tab or raise Chrome, also when they reuse a tab that is already open. `--focus` and `tabs focus` still do. Until now taking focus was the default and `--no-focus` turned it off.

@@ -73,6 +73,7 @@ prune_old_runtimes() {
     )
   done
   for browser_dir in google-chrome google-chrome-for-testing chromium BraveSoftware/Brave-Browser microsoft-edge; do
+    references+=("$CONFIG_HOME/$browser_dir")
     for prefs in "$CONFIG_HOME/$browser_dir"/*/Preferences "$CONFIG_HOME/$browser_dir"/*/"Secure Preferences"; do
       if [ -f "$prefs" ]; then references+=("$prefs"); fi
     done
@@ -101,15 +102,24 @@ def protect(reference):
         protected.add(os.path.realpath(os.path.join(str(root), inner)))
 
 
+# What may not be read (macOS can keep a terminal out of a browser's profile) could name any tree.
+hidden = None
 for reference in references:
     if not reference:
         continue
     if os.path.isdir(reference):
         protect(reference)
+        try:
+            os.listdir(reference)
+        except OSError:
+            hidden = hidden or reference
         continue
     try:
         text = Path(reference).read_text(encoding='utf-8', errors='replace')
+    except (FileNotFoundError, NotADirectoryError):
+        continue
     except OSError:
+        hidden = hidden or reference
         continue
     for match in pattern.finditer(text):
         protect(match.group(0))
@@ -124,11 +134,16 @@ except (OSError, ValueError):
 if not isinstance(ledger, dict):
     ledger = {}
 seen = {}
+kept = 0
 for path in sorted(root.iterdir()):
     if path.is_symlink() or not path.is_dir() or not re.fullmatch(r'runtime-[A-Za-z0-9_-]+', path.name):
         continue
     if os.path.realpath(path) in protected:
         seen[path.name] = now
+        continue
+    if hidden:
+        seen[path.name] = now  # it could be in use, so its 30 days start again
+        kept += 1
         continue
     last = ledger.get(path.name)
     if type(last) in (int, float) and cutoff < last <= now:
@@ -144,6 +159,8 @@ for path in sorted(root.iterdir()):
         print(f'Pruned old runtime copy: {path}')
     except OSError as exc:
         print(f'overseer-browser: could not prune old runtime copy {path}: {exc}', file=sys.stderr)
+if kept:
+    print(f'Kept {kept} other runtime copies: this terminal may not read {hidden}, so a browser could still load one of them')
 try:
     fd, staged = tempfile.mkstemp(prefix='.publish-', dir=str(root.parent))
     with os.fdopen(fd, 'w', encoding='utf-8') as handle:

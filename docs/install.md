@@ -95,6 +95,15 @@ overseer-browser --session default extension reload
 extension needs one Reload click in `chrome://extensions`. The extension
 reconnects to the native host on its own within seconds.
 
+`refresh-extension` reads in Chrome's profile which folder the extension was
+loaded from. If macOS does not let your terminal read the profile, it uses the
+folder of the last refresh. The first time, name the folder yourself;
+`chrome://extensions` shows it under **Details**, "Loaded from":
+
+```sh
+OVERSEER_BROWSER_LOADED_EXTENSION="<folder>" overseer-browser refresh-extension
+```
+
 `overseer-browser status` reports `extension_update` when the loaded extension
 is older than the installed CLI.
 

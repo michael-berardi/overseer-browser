@@ -130,6 +130,7 @@ prune_old_runtimes() {
   local dir prefs
   for dir in "Google/Chrome" "Google/Chrome for Testing" "Chromium" "BraveSoftware/Brave-Browser" "Microsoft Edge"; do
     references+=(
+      "$HOME/Library/Application Support/$dir"
       "$HOME/Library/Application Support/$dir/NativeMessagingHosts/com.paretocybernetics.overseer_browser.json"
     )
     for prefs in "$HOME/Library/Application Support/$dir"/*/Preferences "$HOME/Library/Application Support/$dir"/*/"Secure Preferences"; do
@@ -160,15 +161,24 @@ def protect(reference):
         protected.add(os.path.realpath(os.path.join(str(root), inner)))
 
 
+# What may not be read (macOS can keep a terminal out of a browser's profile) could name any tree.
+hidden = None
 for reference in references:
     if not reference:
         continue
     if os.path.isdir(reference):
         protect(reference)
+        try:
+            os.listdir(reference)
+        except OSError:
+            hidden = hidden or reference
         continue
     try:
         text = Path(reference).read_text(encoding='utf-8', errors='replace')
+    except (FileNotFoundError, NotADirectoryError):
+        continue
     except OSError:
+        hidden = hidden or reference
         continue
     for match in pattern.finditer(text):
         protect(match.group(0))
@@ -183,11 +193,16 @@ except (OSError, ValueError):
 if not isinstance(ledger, dict):
     ledger = {}
 seen = {}
+kept = 0
 for path in sorted(root.iterdir()):
     if path.is_symlink() or not path.is_dir() or not re.fullmatch(r'runtime-[A-Za-z0-9_-]+', path.name):
         continue
     if os.path.realpath(path) in protected:
         seen[path.name] = now
+        continue
+    if hidden:
+        seen[path.name] = now  # it could be in use, so its 30 days start again
+        kept += 1
         continue
     last = ledger.get(path.name)
     if type(last) in (int, float) and cutoff < last <= now:
@@ -203,6 +218,8 @@ for path in sorted(root.iterdir()):
         print(f'Pruned old runtime copy: {path}')
     except OSError as exc:
         print(f'overseer-browser: could not prune old runtime copy {path}: {exc}', file=sys.stderr)
+if kept:
+    print(f'Kept {kept} other runtime copies: this terminal may not read {hidden}, so a browser could still load one of them')
 try:
     fd, staged = tempfile.mkstemp(prefix='.publish-', dir=str(root.parent))
     with os.fdopen(fd, 'w', encoding='utf-8') as handle:
@@ -345,7 +362,7 @@ uninstall() {
   elif [ -e "$cli_launcher" ]; then
     printf 'Preserved unrelated CLI launcher: %s\n' "$cli_launcher"
   fi
-  rm -f "$manifest" "$testing_manifest" "$host_path" "$app_support/token" "$source_root_file" "$cli_launcher_path_file"
+  rm -f "$manifest" "$testing_manifest" "$host_path" "$app_support/token" "$source_root_file" "$cli_launcher_path_file" "$app_support/loaded-extension"
   rm -rf "$app_support/native_host" "$app_support/cli" "$app_support/scripts"
   printf 'Removed native host and manifest\n'
 }
@@ -421,17 +438,41 @@ source, app_support, override = sys.argv[1], sys.argv[2], sys.argv[3]
 EXTENSION_ID = 'iabfdeokmilpklblkgccpjlekchfjcno'
 new = json.load(open(os.path.join(source, 'manifest.json')))
 targets = [override] if override else []
+# The folder of the last refresh, for when macOS keeps this terminal out of Chrome's profile.
+record = os.path.join(app_support, 'loaded-extension')
+hidden = []
 if not targets:
     home = os.path.expanduser('~/Library/Application Support')
+    for browser in glob.glob(home + '/Google/Chrome*'):
+        try:
+            os.listdir(browser)
+        except PermissionError:
+            hidden.append(browser)
+        except OSError:
+            continue
     for prefs in glob.glob(home + '/Google/Chrome*/*/Secure Preferences') + glob.glob(home + '/Google/Chrome*/*/Preferences'):
         try:
             entry = json.load(open(prefs)).get('extensions', {}).get('settings', {}).get(EXTENSION_ID) or {}
+        except PermissionError:
+            hidden.append(prefs)
+            continue
         except (OSError, ValueError):
             continue
-        if entry.get('location') == 4 and entry.get('path') and entry['path'] not in targets:
-            targets.append(entry['path'])
+        if entry.get('location') == 4 and entry.get('path') and os.path.realpath(entry['path']) not in targets:
+            targets.append(os.path.realpath(entry['path']))
+    if hidden and not targets:
+        try:
+            targets = [line for line in open(record, encoding='utf-8').read().splitlines() if line]
+        except OSError:
+            pass
+        if not targets:
+            sys.exit(f'macOS does not let this terminal read {hidden[0]}, so the folder Chrome loads is unknown. '
+                     'chrome://extensions shows it: Details, "Loaded from". Name it once: '
+                     'OVERSEER_BROWSER_LOADED_EXTENSION="<folder>" overseer-browser refresh-extension')
+        print(f'macOS does not let this terminal read {hidden[0]}; using the folder of the last refresh')
 if not targets:
     sys.exit('no unpacked OverSeer Browser folder is loaded in Chrome; Load unpacked ' + source + ' once')
+refreshed = []
 for target in targets:
     target = os.path.realpath(target)
     if target.startswith(os.path.realpath(os.path.join(app_support, 'runtimes')) + os.sep):
@@ -443,6 +484,7 @@ for target in targets:
         sys.exit(f'{target} has no readable manifest.json ({exc}); not touching it')
     if current.get('key') != new.get('key') or current.get('name') != new.get('name'):
         sys.exit(f'{target} is not this extension (manifest key or name differs); not touching it')
+    refreshed.append(target)
     if current.get('version') == new.get('version'):
         print(f'{target} already holds {new["version"]}; if Chrome still reports an older version, click Reload on OverSeer Browser in chrome://extensions once')
         continue
@@ -462,6 +504,11 @@ for target in targets:
         raise
     print(f'Put extension {new["version"]} (was {current.get("version")}) into the folder Chrome loads: {target}')
     print(f'Previous copy kept at {previous}. Now click Reload on OverSeer Browser in chrome://extensions once.')
+if refreshed:
+    fd, staged = tempfile.mkstemp(prefix='.publish-', dir=app_support)
+    with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+        handle.write(''.join(target + '\n' for target in refreshed))
+    os.replace(staged, record)
 PYREFRESH
 }
 
@@ -510,7 +557,7 @@ uninstall() {
   elif [ -e "$CLI_LAUNCHER" ]; then
     say "Preserved unrelated CLI launcher: $CLI_LAUNCHER"
   fi
-  rm -f "$MANIFEST" "$TESTING_MANIFEST" "$HOST_PATH" "$TOKEN_PATH" "$SOURCE_ROOT_PATH" "$CLI_LAUNCHER_PATH"
+  rm -f "$MANIFEST" "$TESTING_MANIFEST" "$HOST_PATH" "$TOKEN_PATH" "$SOURCE_ROOT_PATH" "$CLI_LAUNCHER_PATH" "$APP_SUPPORT/loaded-extension"
   rm -rf "$HOST_DIR" "$CLI_DIR" "$MANAGER_DIR"
   say "Removed native host and manifest"
   say "If Chrome still shows the extension, remove/reload it from $CHROME_EXTENSIONS_PAGE."
