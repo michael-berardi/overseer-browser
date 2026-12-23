@@ -112,16 +112,38 @@ the new runtime, so the relay survives the next extension reload. The extension
 Chrome loads unpacked still has to be reloaded in `chrome://extensions` after an
 update; Chrome never reloads it on its own.
 
-Agent Windows never take focus (0.6.2+). `sessions start` opens them unfocused
-and `tabs select` switches tabs without raising the window, so an agent working
-in your everyday browser does not interrupt you. A new Agent Window first shows
-a blank page titled `OverSeer Agent Window`, which window managers can match to
-keep it off your workspace.
+Agent Windows never take focus unless you ask with `--focus` or `tabs focus`.
+`sessions start` opens them unfocused and `tabs select` switches tabs without
+raising the window, so an agent working in your everyday browser does not
+interrupt you. A new Agent Window first shows a blank page titled `OverSeer
+Agent Window`, which window managers can match to keep it off your workspace.
 
 `OVERSEER_BROWSER_CONNECTION=managed` keeps the isolated browser;
 `OVERSEER_BROWSER_CONNECTION=/path/to/descriptor.json` selects another
 descriptor. An explicit `OVERSEER_BROWSER_RUNTIME` takes precedence over both.
 Rerun the selection helper after the relay's runtime or token changes.
+
+### Tabs in your own window
+
+`--user-window` opens a page in your everyday Chrome window instead of an Agent
+Window, for work you want to see or take over:
+
+```sh
+overseer-browser open https://example.com --user-window           # a background tab
+overseer-browser open https://example.com --user-window --focus   # switches to it and raises Chrome
+overseer-browser tabs focus                                       # raises the session's tab later
+overseer-browser --session s sessions start --user-window         # every tab of this session, no Agent Window
+```
+
+The tab opens in the background: you stay on the tab you are on, and navigating
+it again does not switch to it either. `--focus` and `tabs focus` switch to it and
+raise Chrome; `tabs select` switches to it without raising Chrome. A screenshot or
+a recording needs the tab to be the active one of its window and visible, so
+select or focus it first. Chrome slows timers in background tabs, so clicking or
+typing there can take about a second.
+
+The site must be allowed in the popup (all sites, for a tab without a URL), and
+the tab stays open when the session ends.
 
 ### Phone-width window
 

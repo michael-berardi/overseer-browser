@@ -1020,7 +1020,7 @@ async function dispatchCommand(request: NativeRequest, state: InflightRequest): 
         await sessions.cleanupTab(reusableUserTabId!);
         const navigation = await prepareNavigationWait(reusableUserTabId!, params);
         try {
-          if (focus !== false) await sessions.focusTab(reusableUserTabId!);
+          if (focus === true) await sessions.focusTab(reusableUserTabId!);
           await browser.tabs.update(reusableUserTabId!, { url });
           return await navigation.promise;
         } catch (error) {

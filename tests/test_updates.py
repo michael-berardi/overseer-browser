@@ -27,8 +27,10 @@ from cli import main as cli_main
 from native_host.protocol import ProtocolError, validate_extension_message
 
 REPO = Path(__file__).resolve().parents[1]
-CURRENT = "0.11.6"
-NEXT = "0.12.0"
+CURRENT = cli_main.CLI_VERSION
+_MAJOR, _MINOR, _PATCH = map(int, CURRENT.split("."))
+NEXT = f"{_MAJOR}.{_MINOR + 1}.0"
+AFTER_NEXT = f"{_MAJOR}.{_MINOR + 1}.1"
 
 
 class TTY(io.StringIO):
@@ -63,7 +65,7 @@ class Sandbox(unittest.TestCase):
 class VersionTests(unittest.TestCase):
     def test_only_strictly_newer_stable_versions_count(self) -> None:
         self.assertTrue(updates.is_newer(NEXT, CURRENT))
-        self.assertTrue(updates.is_newer("v0.11.7", CURRENT))
+        self.assertTrue(updates.is_newer(f"v{_MAJOR}.{_MINOR}.{_PATCH + 1}", CURRENT))
         self.assertTrue(updates.is_newer("0.11.10", "0.11.9"))
         self.assertFalse(updates.is_newer(CURRENT, CURRENT))
         self.assertFalse(updates.is_newer("0.10.17", CURRENT))
@@ -77,7 +79,7 @@ class CheckTests(Sandbox):
         state = updates.check_now(CURRENT, self.env, lambda url: self.record(), now=100.0)
         self.assertEqual((state["latest"], state["error"], state["checked_at"]), (NEXT, "", 100.0))
         self.assertEqual(updates.report(CURRENT, state, self.env)["state"], "available")
-        for ignored in (self.record(draft=True), self.record(prerelease=True), self.record(tag="v0.12.0-rc.1"), self.record(tag="nightly")):
+        for ignored in (self.record(draft=True), self.record(prerelease=True), self.record(tag=f"v{NEXT}-rc.1"), self.record(tag="nightly")):
             state = updates.check_now(CURRENT, self.env, lambda url, r=ignored: r)
             self.assertEqual(state["latest"], "")
             self.assertEqual(updates.report(CURRENT, state, self.env)["state"], "current")
@@ -159,7 +161,7 @@ class NoticeTests(Sandbox):
         self.release()
         self.available()
         self.assertEqual(updates.notice(CURRENT, self.env, now=10.0), [
-            "overseer-browser 0.12.0 available (you have 0.11.6) · run: overseer-browser update",
+            f"overseer-browser {NEXT} available (you have {CURRENT}) · run: overseer-browser update",
             "turn on automatic updates: overseer-browser update --auto on · skip: overseer-browser update --skip",
         ])
         self.assertEqual(updates.notice(CURRENT, self.env, now=10.0 + 3_600), [])
@@ -167,8 +169,8 @@ class NoticeTests(Sandbox):
         updates.update_state(self.env, skip=NEXT, shown="")
         self.assertEqual(updates.notice(CURRENT, self.env), [])
         self.available(skip=NEXT)
-        updates.update_state(self.env, latest="0.12.1")
-        self.assertIn("overseer-browser 0.12.1 available", updates.notice(CURRENT, self.env)[0])
+        updates.update_state(self.env, latest=AFTER_NEXT)
+        self.assertIn(f"overseer-browser {AFTER_NEXT} available", updates.notice(CURRENT, self.env)[0])
 
     def test_notice_follows_install_kind_and_auto_state(self) -> None:
         self.available()
@@ -201,7 +203,7 @@ class NoticeTests(Sandbox):
             cli_main._after_command("tabs", True, False, dict(self.env, NO_COLOR="1"))
         self.assertEqual(out.getvalue(), "")
         self.assertEqual(err.getvalue().splitlines()[0],
-                         "overseer-browser 0.12.0 available (you have 0.11.6) · run: overseer-browser update")
+                         f"overseer-browser {NEXT} available (you have {CURRENT}) · run: overseer-browser update")
         self.assertEqual(len(err.getvalue().splitlines()), 2)
 
     def test_emit_dims_only_the_second_line_on_a_terminal(self) -> None:
@@ -348,9 +350,9 @@ class InstallTests(Sandbox):
         self.release(NEXT)
         updates.keep_previous(NEXT, self.env)
         self.assertEqual([p.name for p in (self.home / "previous").iterdir()], [f"release-{NEXT}"])
-        self.assertFalse(updates.prune_previous("0.12.1", self.env, used=False))
+        self.assertFalse(updates.prune_previous(AFTER_NEXT, self.env, used=False))
         self.assertFalse(updates.prune_previous(NEXT, self.env, used=True))  # not newer than the kept copy
-        self.assertTrue(updates.prune_previous("0.12.1", self.env, used=True))
+        self.assertTrue(updates.prune_previous(AFTER_NEXT, self.env, used=True))
         self.release(NEXT)
         updates.keep_previous(NEXT, self.env)
         self.assertTrue(updates.prune_previous(NEXT, self.env, now=time.time() + updates.KEEP_PREVIOUS + 1))
@@ -363,7 +365,7 @@ class InstallTests(Sandbox):
                                     lambda url: self.record(), self.installer())
         self.assertEqual((result["state"], result["auto"]), ("installed", False))
         self.assertTrue(updates.load_state(self.env)["asked"])
-        declined = updates.run_update("0.11.6", self.env, True, lambda prompt: "n", io.StringIO(), lambda url: self.record())
+        declined = updates.run_update(CURRENT, self.env, True, lambda prompt: "n", io.StringIO(), lambda url: self.record())
         self.assertEqual(declined["state"], "declined")
         current = updates.run_update(NEXT, self.env, True, None, io.StringIO(), lambda url: self.record())
         self.assertEqual(current["state"], "current")

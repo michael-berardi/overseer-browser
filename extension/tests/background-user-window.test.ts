@@ -170,7 +170,7 @@ afterEach(() => {
 });
 
 describe('user-window sessions and tab focus', () => {
-  it('starts a user-window session without spawning an Agent Window, opens and focuses a tab in the user window, reuses it on navigate, and leaves it open on stop', async () => {
+  it('starts a user-window session without spawning an Agent Window, opens a background tab in the user window, reuses it on navigate without taking focus, and leaves it open on stop', async () => {
     const h = await loadBackgroundHarness(true);
     const started = await h.background.dispatch(
       { version: 1, kind: 'request', request_id: 's1', session_key: 'co-browse', command: 'sessions.start', params: { name: 'co-browse', user_window: true } },
@@ -198,6 +198,18 @@ describe('user-window sessions and tab focus', () => {
     expect(navigated.id).toBe(opened.id);
     expect(navigated.url).toBe('https://example.test/step2');
     expect(h.tabsCreate).toHaveBeenCalledTimes(1);
+    // The operator may be on another tab by now: a plain navigate neither switches to this one nor raises the window.
+    expect(h.windowsUpdate).not.toHaveBeenCalled();
+    expect(h.tabsUpdate).not.toHaveBeenCalledWith(opened.id, expect.objectContaining({ active: true }));
+
+    // Only an explicit focus does.
+    await h.background.dispatch(
+      { version: 1, kind: 'request', request_id: 'n3', session_key: 'co-browse', command: 'navigate', params: { url: 'https://example.test/step3', focus: true } },
+      { cancelled: false },
+    );
+    expect(h.tabsCreate).toHaveBeenCalledTimes(1);
+    expect(h.tabsUpdate).toHaveBeenCalledWith(opened.id, { active: true });
+    expect(h.windowsUpdate).toHaveBeenCalledWith(h.userWindowId, { focused: true });
 
     // tabs.focus activates and focuses the tab's window.
     h.windowsUpdate.mockClear();
@@ -265,6 +277,17 @@ describe('user-window sessions and tab focus', () => {
     expect(userTab.windowId).toBe(h.userWindowId);
     expect(userTab.windowId).not.toBe(started.agentWindowId);
     expect(h.windowsUpdate).toHaveBeenCalledWith(h.userWindowId, { focused: true });
+
+    // Without focus it opens in the background too, not only with focus: false.
+    h.windowsUpdate.mockClear();
+    h.tabsCreate.mockClear();
+    const plainTab = await h.background.dispatch(
+      { version: 1, kind: 'request', request_id: 'c1b', session_key: 'mixed', command: 'tabs.create', params: { url: 'https://example.test/plain', window: 'user' } },
+      { cancelled: false },
+    ) as chrome.tabs.Tab;
+    expect(plainTab.windowId).toBe(h.userWindowId);
+    expect(h.tabsCreate).toHaveBeenCalledWith(expect.objectContaining({ windowId: h.userWindowId, active: false }));
+    expect(h.windowsUpdate).not.toHaveBeenCalled();
 
     // Respects focus: false when requested (keeps tab inactive and window unfocused).
     h.windowsUpdate.mockClear();

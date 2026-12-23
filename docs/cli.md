@@ -8,10 +8,10 @@ overseer-browser --version
 overseer-browser [--session KEY] health
 overseer-browser [--session KEY] status [--json]
 overseer-browser doctor
-overseer-browser sessions start [name] [--mobile [--width PX] [--height PX]] | stop | list
+overseer-browser sessions start [name] [--mobile [--width PX] [--height PX]] [--user-window] | stop | list
 overseer-browser windows resize <width> <height>
-overseer-browser tabs list | create [url] | select <id> | close <id> | borrow <id> | return <id>
-overseer-browser navigate <url> [--wait-until load|interactive]
+overseer-browser tabs list | create [url] [--user-window] [--focus] | focus [id] | select <id> | close <id> | borrow <id> | return <id>
+overseer-browser open | navigate <url> [--user-window] [--focus] [--wait-until load|interactive]
 overseer-browser back | forward | reload [--wait-until load|interactive]
 overseer-browser snapshot [--max-nodes N]
 overseer-browser observe [--max-nodes N] [--changes]

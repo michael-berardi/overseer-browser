@@ -65,4 +65,5 @@ done
 echo "build-release: release URLs point at github.com/$slug"
 ( cd "$OUT" && if command -v sha256sum >/dev/null 2>&1; then sha256sum overseer-browser.tar.gz overseer-browser.zip install.sh install.ps1; else shasum -a 256 overseer-browser.tar.gz overseer-browser.zip install.sh install.ps1; fi > SHA256SUMS )
 echo "built $OUT for $commit"
+echo "next: scripts/sign-release.sh $OUT adds the signed bundle that every release ships"
 ls -l "$OUT"

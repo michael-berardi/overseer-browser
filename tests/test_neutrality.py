@@ -58,6 +58,11 @@ CANONICAL_URL_RE = re.compile(
     r"|https://img\.shields\.io/github/[a-z/-]+/michael-berardi/overseer-browser(?![A-Za-z0-9_-])"
 )
 
+# The README's last lines link the sibling projects: exactly these Markdown links, in no other file.
+README_SIBLING_LINK_RE = re.compile(
+    r"\]\(https://github\.com/michael-berardi(?:/(?:ultraterm-computer-use|rusty-mirror|carl))?\)"
+)
+
 # Documented allowlist. Entries must explain why the match is acceptable.
 ALLOWLIST = {
     # Example: "path/to/file": {"line": 1, "text": "allowed text"},
@@ -145,6 +150,8 @@ class NeutralityTests(unittest.TestCase):
                 continue
             for lineno, line in enumerate(text.splitlines(), start=1):
                 line = CANONICAL_URL_RE.sub("", line)
+                if path == ROOT / "README.md":
+                    line = README_SIBLING_LINK_RE.sub("", line)
                 for match in (m for pattern in patterns for m in pattern.finditer(line)):
                     rel = str(path.relative_to(ROOT))
                     allowed = ALLOWLIST.get(rel)
@@ -153,6 +160,11 @@ class NeutralityTests(unittest.TestCase):
                     hits.append(f"{rel}:{lineno}: personal name {match.group(0)!r}")
         if hits:
             self.fail("Personal names found in shipped files:\n" + "\n".join(hits))
+
+    def test_readme_links_only_the_named_sibling_projects(self):
+        self.assertEqual(README_SIBLING_LINK_RE.sub("", "[Carl](https://github.com/michael-berardi/carl)"), "[Carl")
+        for bad in ("[x](https://github.com/michael-berardi/other-repo)", "https://github.com/michael-berardi/carl", "[x](https://github.com/michael-berardi/carl/issues)"):
+            self.assertRegex(README_SIBLING_LINK_RE.sub("", bad), PERSONAL_RE)
 
     def test_canonical_url_is_the_only_allowed_owner_form(self):
         ok = "https://github.com/michael-berardi/overseer-browser/releases/latest"

@@ -13,7 +13,7 @@ ROOT=$(pwd)
 DIST="$ROOT/dist/release"
 
 echo "== shellcheck =="
-shellcheck scripts/install.sh scripts/build-release.sh
+shellcheck scripts/install.sh scripts/build-release.sh scripts/sign-release.sh
 
 echo "== build release assets =="
 scripts/build-release.sh "$DIST"

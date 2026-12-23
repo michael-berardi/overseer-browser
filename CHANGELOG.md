@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.11.7 — 2026-12-22
+
+- Tabs in your own Chrome window (`--user-window`) open in the background. `open`, `navigate` and `tabs create` no longer switch to the tab or raise Chrome, also when they reuse a tab that is already open. `--focus` and `tabs focus` still do. Until now taking focus was the default and `--no-focus` turned it off.
+- `docs/cli.md`, `docs/usage.md` and `PROTOCOL.md` describe `--user-window`, `--focus` and `tabs focus`, which were only in `--help`.
+- The release has `overseer-browser-signed-release.zip` again, the signed and notarized bundle of the release files that 0.11.5 and 0.11.6 lacked. `scripts/sign-release.sh` makes it.
+
 ## 0.11.6 — 2026-12-19
 
 - Remove redundant `optional_host_permissions` (`<all_urls>`, `http://*/*`, `https://*/*`) from the MV3 manifest because required `host_permissions` already includes `<all_urls>`, eliminating Chrome's three redundant-permission errors on `chrome://extensions`.
