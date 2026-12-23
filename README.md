@@ -1,67 +1,32 @@
 # OverSeer Browser
 
-<img src="extension/public/icon-128.png" alt="OverSeer Browser icon" width="96" />
+<img src="extension/public/icon-128.png" alt="OverSeer Browser icon" width="96">
 
-[![Latest release](https://img.shields.io/github/v/release/michael-berardi/overseer-browser?style=flat-square&label=release)](https://github.com/michael-berardi/overseer-browser/releases/latest)
-[![License: MIT](https://img.shields.io/badge/license-MIT-green?style=flat-square)](LICENSE)
-[![Platform](https://img.shields.io/badge/platform-macOS%20%C2%B7%20Linux%20%C2%B7%20Windows-555?style=flat-square)](#install)
-[![Chromium](https://img.shields.io/badge/Chromium-JSON_CLI-3178C6?style=flat-square)](#first-session)
+OverSeer Browser gives each coding agent its own browser window, so your own tabs stay yours.
 
-**Give every coding agent its own isolated Chromium window — your personal tabs stay yours.**
+[Website](https://paretocybernetics.com/projects/overseer-browser/) · [Guide](docs/usage.md) · [Commands](docs/cli.md) · [Releases](https://github.com/michael-berardi/overseer-browser/releases) · [Changelog](CHANGELOG.md)
 
-[Install](#install) · [First session](#first-session) · [Privacy](#privacy) · [Reference](#reference)
-
-Control Chromium from a CLI that returns JSON. Built for local scripts and
-coding agents: an extension and Python native host handle browser commands,
-without a model SDK or cloud service.
-
-Sessions use dedicated agent windows in a separate Chrome for Testing profile.
-You can also explicitly lend tabs from an everyday browser. Session keys route
-commands, but are not security credentials: sessions share cookies and site
-permissions within the dedicated profile.
+Agents use it from the command line to open pages, click, type and take screenshots. It runs a separate copy of Chrome with its own profile. If an agent needs a page you are signed in to, you can lend it that one tab.
 
 ## Install
 
-Requires Python 3.9+ and [Chrome for Testing](https://googlechromelabs.github.io/chrome-for-testing/).
-The dedicated-browser lifecycle supports macOS and Linux. Windows installation
-is experimental; isolated startup and POSIX-only media cleanup are unavailable.
-
-macOS and Linux (no Node.js needed):
+You need Python 3.9 or newer and [Chrome for Testing](https://googlechromelabs.github.io/chrome-for-testing/). On macOS and Linux:
 
 ```sh
 curl -fsSL https://github.com/michael-berardi/overseer-browser/releases/latest/download/install.sh | sh
 ```
 
-Windows (PowerShell):
+If your terminal does not find `overseer-browser`, add `~/.local/bin` to your PATH. On Linux, also set `OVERSEER_BROWSER_CHROME` to the full path of Chrome for Testing.
+
+On Windows, in PowerShell. Windows support is experimental and cannot start a separate browser yet:
 
 ```powershell
 irm https://github.com/michael-berardi/overseer-browser/releases/latest/download/install.ps1 | iex
 ```
 
-### From source
+[More about installing and removing it](docs/install.md)
 
-On macOS (also requires Node.js and npm):
-
-```sh
-git clone https://github.com/michael-berardi/overseer-browser.git
-cd overseer-browser
-./scripts/manage-macos.sh install
-```
-
-The installer builds the extension, registers a per-user native host, and puts
-the CLI in `~/.local/bin`. Add that directory to PATH if needed. It does not
-open a browser.
-
-See [installation and updates](docs/install.md) for source builds, Windows,
-uninstalling, and loading the extension to lend everyday tabs.
-
-## Updates
-
-The CLI (in a terminal) and the extension popup tell you when a newer release
-exists. `overseer-browser update` installs it after checking its SHA-256;
-automatic updates are off until you turn them on. See [Updates](docs/updates.md).
-
-## First session
+## First use
 
 ```sh
 export OVERSEER_BROWSER_SESSION=demo
@@ -72,63 +37,32 @@ overseer-browser screenshot
 overseer-browser sessions stop
 ```
 
-`sessions start` launches a dedicated browser. On first launch, approve the
-extension and enable its native connection and site access in its popup, then
-retry if startup timed out. `evaluate` uses Chrome's **Allow User Scripts** setting where available and
-falls back to MAIN-world injection on pages that permit it. Strict-CSP pages
-still need that setting. Your personal profile's permissions are not copied.
+The first time, approve the extension in the new browser, then open its popup and turn on the connection and site access. If the command stops waiting before you finish, run it again.
 
-Screenshots retry Chrome capture-rate limits. A covered Agent Window is moved
-clear of its cover for the capture (never focused or resized) and put back;
-persistent limits or a window that stays hidden return an actionable error.
+`observe` lists the buttons, links and other items you can see on the page and gives each a short name, such as `osr-12`. An agent uses that name to click: `overseer-browser click osr-12`.
 
-Use refs returned by `observe` for actions such as `click osr-12`.
-Use a distinct `--session KEY` or `OVERSEER_BROWSER_SESSION` for each concurrent
-agent. Video recording requires a fresh approval click in the extension popup.
+## Good to know
 
-If OverSeer Browser kept agent browser QA out of your own tabs, starring the repo helps others find it. Rough edges → [open an issue](https://github.com/michael-berardi/overseer-browser/issues).
+- Give each agent its own session name so they do not get in each other's way.
+- Sessions in the separate browser share cookies. A session name keeps work apart, but it is not a password.
+- Recording video needs your click each time.
 
 ## Privacy
 
-- Nothing is sent to us: no account, telemetry, analytics or cloud control plane.
-- Network: a daily update check, one anonymous HTTPS GET of GitHub's public
-  release record (off: `OVERSEER_BROWSER_NO_UPDATE_CHECK=1`); install and
-  update fetch release files.
-- Stored locally: a token, bounded `0600` logs, session and update state, and
-  evidence only when you ask. Details in [PRIVACY.md](PRIVACY.md).
+- No account, telemetry or cloud service. Nothing is sent to us.
+- At most once a day it looks for a new version on GitHub, with one anonymous HTTPS GET. Set `OVERSEER_BROWSER_NO_UPDATE_CHECK=1` to turn it off.
+- Screenshots and recordings are saved only when you or your agent asks for them.
+- [PRIVACY.md](PRIVACY.md) lists everything stored on your computer.
 
 ## Reference
 
-- [Usage guide](docs/usage.md): parallel sessions, tab lending, mobile-width
-  windows, screenshots, QA evidence, recording and connection troubleshooting.
-- [CLI reference](docs/cli.md), or `overseer-browser help`.
-- [Protocol](PROTOCOL.md) and [read-only DOM queries](DOM_QUERIES.md).
-- [Privacy](PRIVACY.md) and [security](SECURITY.md): local data flow and trust boundaries.
-- [Updates](docs/updates.md): anonymous daily check, opt-outs, install and rollback.
-- [Contributing](CONTRIBUTING.md) and [changelog](CHANGELOG.md).
-
-## Development
-
-```sh
-npm ci --prefix extension
-npm run check --prefix extension
-npm test --prefix extension
-npm run build --prefix extension
-python3 -m unittest tests.test_browser_bridge
-```
-
-The extension tests use Node-based browser doubles, not a running browser.
-The Python bridge tests use fixtures and local sockets. For local npm commands,
-prefix with `DO_NOT_TRACK=1 npm_config_audit=false npm_config_fund=false` on a
-POSIX shell to skip registry audit/funding requests. See
-[Contributing](CONTRIBUTING.md) for manual browser checks.
+- [Working with several agents, lending tabs and fixing connections](docs/usage.md)
+- [All commands](docs/cli.md)
+- [How the parts talk to each other](PROTOCOL.md)
+- [Reading a page without changing it](DOM_QUERIES.md)
+- [Updates](docs/updates.md)
+- [Contributing](CONTRIBUTING.md) and [Security](SECURITY.md)
 
 ## License
 
-[MIT](LICENSE). [Third-party notices](THIRD_PARTY_NOTICES.txt).
-
----
-
-**Works well with** [UltraTerm Computer Use](https://github.com/michael-berardi/ultraterm-computer-use) (local desktop automation) · [Rusty Mirror](https://github.com/michael-berardi/rusty-mirror) (Tauri testing twin) · [Carl](https://github.com/michael-berardi/carl) (agent bot gateway) · [All projects →](https://github.com/michael-berardi)
-
-Part of [Pareto Cybernetics](https://paretocybernetics.com/projects/overseer-browser/): free, private, open-source tools for working with AI agents.
+[MIT](LICENSE). See [third-party notices](THIRD_PARTY_NOTICES.txt). OverSeer Browser is part of [Pareto Cybernetics](https://paretocybernetics.com/projects/overseer-browser/).

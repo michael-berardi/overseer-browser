@@ -225,3 +225,43 @@ Read-only [DOM queries](../DOM_QUERIES.md) run through the native `dom.query`
 command against an owned tab. They need no User Scripts permission and never
 fall back to `evaluate`.
 
+## First session
+
+```sh
+export OVERSEER_BROWSER_SESSION=demo
+overseer-browser sessions start demo
+overseer-browser tabs create https://example.com
+overseer-browser observe
+overseer-browser screenshot
+overseer-browser sessions stop
+```
+
+`sessions start` launches a dedicated browser. On first launch, approve the
+extension and enable its native connection and site access in its popup, then
+retry if startup timed out. `evaluate` uses Chrome's **Allow User Scripts** setting where available and
+falls back to MAIN-world injection on pages that permit it. Strict-CSP pages
+still need that setting. Your personal profile's permissions are not copied.
+
+Screenshots retry Chrome capture-rate limits. A covered Agent Window is moved
+clear of its cover for the capture (never focused or resized) and put back;
+persistent limits or a window that stays hidden return an actionable error.
+
+Use refs returned by `observe` for actions such as `click osr-12`.
+Use a distinct `--session KEY` or `OVERSEER_BROWSER_SESSION` for each concurrent
+agent. Video recording requires a fresh approval click in the extension popup.
+
+## Development
+
+```sh
+npm ci --prefix extension
+npm run check --prefix extension
+npm test --prefix extension
+npm run build --prefix extension
+python3 -m unittest tests.test_browser_bridge
+```
+
+The extension tests use Node-based browser doubles, not a running browser.
+The Python bridge tests use fixtures and local sockets. For local npm commands,
+prefix with `DO_NOT_TRACK=1 npm_config_audit=false npm_config_fund=false` on a
+POSIX shell to skip registry audit/funding requests. See
+[Contributing](../CONTRIBUTING.md) for manual browser checks.
