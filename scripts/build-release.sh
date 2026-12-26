@@ -62,7 +62,8 @@ add_binary() { # platform file
 if [ "$(uname -s)" = Darwin ]; then
   for pair in darwin-arm64:aarch64-apple-darwin darwin-x86_64:x86_64-apple-darwin; do
     (cd "$stage/clack" && clack build --release --strict --target "${pair#*:}" .)
-    add_binary "${pair%:*}" "$stage/clack/.clack-out/${pair#*:}/overseer-browser"
+    out="$stage/clack/.clack-out/${pair#*:}/overseer-browser"; [ -f "$out" ] || out="$stage/clack/.clack-out/overseer-browser" # the native target has no subfolder
+    add_binary "${pair%:*}" "$out"
     if [ -n "${OVERSEER_BROWSER_SIGN_IDENTITY:-}" ]; then
       codesign --force --options runtime --timestamp --sign "$OVERSEER_BROWSER_SIGN_IDENTITY" "$stage/bin/${pair%:*}/overseer-browser"
     fi
