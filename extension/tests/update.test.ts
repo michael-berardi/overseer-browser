@@ -13,11 +13,9 @@ describe('update contract wiring', () => {
   });
 
   it('keeps the popup actions identical to what the native host accepts', () => {
-    const native = read('../../native_host/protocol.py');
-    const updates = read('../../cli/updates.py');
-    const literal = `(${UPDATE_ACTIONS.map((action) => `"${action}"`).join(', ')})`;
-    expect(native).toContain(`UPDATE_ACTIONS = ${literal}`);
-    expect(updates).toContain(`POPUP_ACTIONS = ${literal}`);
+    const native = read('../../clack/src/protocol.cl');
+    const literal = UPDATE_ACTIONS.map((action) => `"${action}"`).join(' | ');
+    expect(native).toContain(`matches!(value, ${literal})`);
   });
 
   it('lays out Settings > Updates as toggles plus one version and Check Now row', () => {

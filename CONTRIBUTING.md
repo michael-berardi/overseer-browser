@@ -14,7 +14,7 @@ Contributions are welcome when they preserve the local-first, controlled-automat
 
 ## Local setup
 
-Use a clean checkout and a supported Node.js/npm version. Do not commit generated output, release archives, credentials, or personal configuration. Generated `.output/` and `chrome-extension/` directories are local staging output and are ignored by Git.
+The CLI and native host are written in [Clack](https://github.com/michael-berardi/clack) 0.10.0 (`clack/`). Node.js and npm are needed only to build the extension. Use a clean checkout. Do not commit generated output, release archives, credentials, or personal configuration. Generated `.output/` and `chrome-extension/` directories are local staging output and are ignored by Git.
 
 ```sh
 npm ci --prefix extension
@@ -33,7 +33,8 @@ Run the focused checks relevant to the change:
 npm run check --prefix extension
 npm test --prefix extension
 npm run build --prefix extension
-python3 -m unittest tests.test_browser_bridge
+sh scripts/test.sh
+sh scripts/check-repo.sh
 ```
 
 Tests should cover observable behavior, not implementation snapshots. At minimum, changes touching these boundaries need focused coverage for:

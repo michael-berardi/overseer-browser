@@ -1,0 +1,11 @@
+[package]
+name = "overseer-browser"
+version = "0.12.0"
+entry = "src/main.cl"
+crate_type = "bin"
+
+[build]
+c_sources = ["c/sys.c"]
+
+[dependencies]
+unixsocket = "1.0.0"

@@ -93,7 +93,7 @@ A native launcher you configure can pass `--operator-relay` and set
 browser that is already running. Select the relay explicitly:
 
 ```sh
-python3 scripts/select-relay.py /absolute/path/to/private/relay-runtime
+overseer-browser select-relay /absolute/path/to/private/relay-runtime
 overseer-browser status --raw-json
 overseer-browser --session my-task sessions start
 ```
@@ -257,11 +257,11 @@ npm ci --prefix extension
 npm run check --prefix extension
 npm test --prefix extension
 npm run build --prefix extension
-python3 -m unittest tests.test_browser_bridge
+sh scripts/test.sh
 ```
 
 The extension tests use Node-based browser doubles, not a running browser.
-The Python bridge tests use fixtures and local sockets. For local npm commands,
+The Clack tests use stand-in browsers and local sockets. For local npm commands,
 prefix with `DO_NOT_TRACK=1 npm_config_audit=false npm_config_fund=false` on a
 POSIX shell to skip registry audit/funding requests. See
 [Contributing](../CONTRIBUTING.md) for manual browser checks.

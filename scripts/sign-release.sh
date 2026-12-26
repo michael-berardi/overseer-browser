@@ -9,24 +9,24 @@ cd "$(dirname "$0")/.."
 OUT="${1:-dist/release}"
 fail() { echo "sign-release: $1" >&2; exit 1; }
 # The checksums as scripts/build-release.sh writes them, of the files in $1.
-sums() { ( cd "$1" && shasum -a 256 overseer-browser.tar.gz overseer-browser.zip install.sh install.ps1 ); }
+sums() { ( cd "$1" && shasum -a 256 overseer-browser.tar.gz install.sh ); }
 # A failed run leaves no signed bundle, not even the one of an earlier build.
 SIGNED="$OUT/overseer-browser-signed-release.zip"
 rm -f "$SIGNED" "$SIGNED.new"
 [ -n "${OVERSEER_BROWSER_SIGN_IDENTITY:-}" ] || fail "set OVERSEER_BROWSER_SIGN_IDENTITY to a Developer ID Application identity"
 [ -n "${OVERSEER_BROWSER_NOTARY_PROFILE:-}" ] || fail "set OVERSEER_BROWSER_NOTARY_PROFILE to a notarytool keychain profile"
-for f in SHA256SUMS overseer-browser.tar.gz overseer-browser.zip install.sh install.ps1; do
+for f in SHA256SUMS overseer-browser.tar.gz install.sh; do
   [ -f "$OUT/$f" ] || fail "$OUT/$f is missing; run scripts/build-release.sh first"
 done
 [ "$(uname -s)" = Darwin ] || fail "signing needs macOS"
-sums "$OUT" | cmp -s - "$OUT/SHA256SUMS" || fail "$OUT/SHA256SUMS is not the checksum list of the four release files"
-version=$(tar -xzOf "$OUT/overseer-browser.tar.gz" cli/main.py | sed -n 's/^CLI_VERSION = "\(.*\)"$/\1/p')
+sums "$OUT" | cmp -s - "$OUT/SHA256SUMS" || fail "$OUT/SHA256SUMS is not the checksum list of the release files"
+version=$(tar -xzOf "$OUT/overseer-browser.tar.gz" VERSION)
 [ -n "$version" ] || fail "$OUT/overseer-browser.tar.gz names no version"
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/overseer-browser-sign.XXXXXX"); trap 'rm -rf "$work"; rm -f "$SIGNED.new"' EXIT
 bundle="$work/OverSeerBrowserRelease.bundle"
 mkdir -p "$bundle/Contents/Resources"
-for f in SHA256SUMS overseer-browser.tar.gz overseer-browser.zip install.sh install.ps1; do cp "$OUT/$f" "$bundle/Contents/Resources/$f"; done
+for f in SHA256SUMS overseer-browser.tar.gz install.sh; do cp "$OUT/$f" "$bundle/Contents/Resources/$f"; done
 cat > "$bundle/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

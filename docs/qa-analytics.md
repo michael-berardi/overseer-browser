@@ -28,16 +28,12 @@ and session guards remain authoritative.
 
 ## Installation
 
-Every supported installer must package `cli/internal_qa.py` with `cli/main.py`.
-The macOS, Linux and Windows installers include it in their staged CLI modules.
-Use the platform installer to update the complete runtime rather than copying
-individual Python files into an installed version.
+The policy is compiled into the `overseer-browser` binary (`clack/src/qa.cl`),
+so every installer ships it with the CLI. Use the installer to update the
+complete runtime.
 
 ## Verification
 
-`python3 -m unittest tests.test_internal_qa tests.test_cli_help` exercises actual
-CLI parsing and actual managed `runpy` module/script entrypoints with mocked
-transport, exact host scope, duplicate markers, opaque values, WHATWG aliases,
-borrowed selection races, structured scope errors, shared timeout budgets and
-post-marker request-size bounds. These checks do not start a browser, host or
-installer and do not verify a published runtime or grant release approval.
+`sh scripts/test.sh` runs the Clack tests, which exercise CLI parsing and the
+native host against a stand-in extension. They do not start a real browser and do
+not verify a published runtime or grant release approval.

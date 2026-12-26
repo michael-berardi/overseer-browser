@@ -14,8 +14,7 @@ describe('manifest privacy invariants', () => {
     expect(config).toContain(`version: '${version}'`);
     expect(lock.version).toBe(version);
     expect(lock.packages[''].version).toBe(version);
-    expect(readFileSync(new URL('../../cli/main.py', import.meta.url), 'utf8')).toContain(`CLI_VERSION = "${version}"`);
-    expect(readFileSync(new URL('../../native_host/host.py', import.meta.url), 'utf8')).toContain(`HOST_VERSION = "${version}"`);
+    expect(readFileSync(new URL('../../clack/clack.toml', import.meta.url), 'utf8')).toContain(`version = "${version}"`);
     expect(config).toContain("permissions: ['activeTab', 'tabCapture', 'offscreen', 'alarms', 'nativeMessaging', 'storage', 'scripting', 'tabs', 'userScripts', 'windows']");
     expect(config).toContain("host_permissions: ['<all_urls>', 'https://meet.google.com/*', 'https://zoom.us/*', 'https://*.zoom.us/*']");
     expect(config).not.toMatch(/^\s*optional_host_permissions\s*:/m);

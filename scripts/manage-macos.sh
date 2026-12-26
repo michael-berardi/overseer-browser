@@ -5,11 +5,8 @@ set -euo pipefail
 
 ACTION="${1:-status}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-PYTHON="${PYTHON:-python3}"
 APP_SUPPORT="${HOME:?HOME is required}/Library/Application Support/OverSeer/browser"
-HOST_DIR="$APP_SUPPORT/native_host"
 CLI_DIR="$APP_SUPPORT/cli"
-CLI_MAIN="$CLI_DIR/main.py"
 MANAGER_DIR="$APP_SUPPORT/scripts"
 MANAGER_PATH="$MANAGER_DIR/manage-macos.sh"
 SOURCE_ROOT_PATH="$APP_SUPPORT/source-root"
@@ -34,13 +31,28 @@ say() { printf '%s\n' "$*"; }
 fail() { printf 'overseer-browser: %s\n' "$*" >&2; exit 1; }
 
 
-PYTHON="$("$PYTHON" -c 'import os,sys; print(os.path.realpath(sys.executable))')" ||
-  fail "Python 3 is required to install the native host"
-[ -x "$PYTHON" ] || fail "resolved Python interpreter is not executable"
+
+# Native binaries: the release bundle ships them; a source checkout builds them with Clack.
+platform() {
+  p_os="$(uname -s | tr '[:upper:]' '[:lower:]')"
+  p_arch="$(uname -m)"
+  case "$p_arch" in aarch64) p_arch=arm64 ;; amd64) p_arch=x86_64 ;; esac
+  printf '%s-%s\n' "$p_os" "$p_arch"
+}
+resolve_binary() {
+  BINARY="$ROOT/bin/$(platform)/overseer-browser"
+  if [ -x "$BINARY" ]; then return 0; fi
+  command -v clack >/dev/null 2>&1 ||
+    fail "this bundle has no binary for $(platform) and Clack is not installed to build one (https://github.com/michael-berardi/clack)"
+  say "Building the native binary with Clack"
+  (cd "$ROOT/clack" && clack build --release --strict .) || fail "clack build failed"
+  BINARY="$ROOT/clack/.clack-out/overseer-browser"
+  [ -x "$BINARY" ] || fail "the build did not produce $BINARY"
+}
 private_setup() {
   umask 077
-  mkdir -p "$APP_SUPPORT" "$HOST_DIR" "$CLI_DIR" "$MANAGER_DIR"
-  chmod 700 "$APP_SUPPORT" "$HOST_DIR" "$CLI_DIR" "$MANAGER_DIR"
+  mkdir -p "$APP_SUPPORT" "$CLI_DIR" "$MANAGER_DIR"
+  chmod 700 "$APP_SUPPORT" "$CLI_DIR" "$MANAGER_DIR"
 }
 resolve_npm() {
   if [ -n "${NPM:-}" ] && command -v "$NPM" >/dev/null 2>&1; then
@@ -96,15 +108,11 @@ build_extension() {
 
 # Publish individual files by same-directory rename; readers never see partial bytes.
 atomic_write() {
-  "$PYTHON" -c 'import os,sys,tempfile
-from pathlib import Path
-p=Path(sys.argv[1]); p.parent.mkdir(parents=True,exist_ok=True)
-fd,t=tempfile.mkstemp(prefix=".publish-",dir=p.parent)
-try:
- with os.fdopen(fd,"wb") as f: f.write(sys.stdin.buffer.read()); f.flush(); os.fsync(f.fileno())
- os.chmod(t,int(sys.argv[2],8)); os.replace(t,p)
-finally:
- if os.path.exists(t): os.unlink(t)' "$1" "${2:-600}"
+  mkdir -p "$(dirname "$1")" || return 1
+  a_tmp="$(mktemp "$(dirname "$1")/.publish-XXXXXX")" || return 1
+  if cat >"$a_tmp" && chmod "${2:-600}" "$a_tmp" && mv -f "$a_tmp" "$1"; then return 0; fi
+  rm -f "$a_tmp"
+  return 1
 }
 
 # Retention: a run killed before its EXIT trap leaves staging and publish debris;
@@ -137,166 +145,55 @@ prune_old_runtimes() {
       if [ -f "$prefs" ]; then references+=("$prefs"); fi
     done
   done
-  "$PYTHON" -I - "$APP_SUPPORT/runtimes" "$RUNTIME" "${references[@]}" <<'PYPRUNE' ||
-import json, os, re, shutil, sys, tempfile, time
-from pathlib import Path
-
-root, current, *references = sys.argv[1:]
-root = Path(root)
-if not root.is_dir():
-    raise SystemExit(0)
-pattern = re.compile(re.escape(str(root)) + r'/runtime-[A-Za-z0-9_-]+')
-root_real = os.path.realpath(root)
-protected = {os.path.realpath(current)}
-
-
-def protect(reference):
-    # A reference either names the runtime tree itself (the OVERSEER_BROWSER_RUNTIME
-    # override is a directory) or names it inside a file (a launcher or manifest).
-    resolved = os.path.realpath(reference)
-    inner = os.path.relpath(resolved, root_real).split(os.sep)[0]
-    if inner == os.pardir:
-        protected.add(resolved)
-    else:
-        protected.add(os.path.realpath(os.path.join(str(root), inner)))
-
-
-# What may not be read (macOS can keep a terminal out of a browser's profile) could name any tree.
-hidden = None
-for reference in references:
-    if not reference:
-        continue
-    if os.path.isdir(reference):
-        protect(reference)
-        try:
-            os.listdir(reference)
-        except OSError:
-            hidden = hidden or reference
-        continue
-    try:
-        text = Path(reference).read_text(encoding='utf-8', errors='replace')
-    except (FileNotFoundError, NotADirectoryError):
-        continue
-    except OSError:
-        hidden = hidden or reference
-        continue
-    for match in pattern.finditer(text):
-        protect(match.group(0))
-now = time.time()
-cutoff = now - 30 * 24 * 60 * 60
-# When each tree was last in use (named at an install); tree mtimes are never changed.
-ledger_path = root.parent / 'runtimes-last-used.json'
-try:
-    ledger = json.loads(ledger_path.read_text(encoding='utf-8'))
-except (OSError, ValueError):
-    ledger = {}
-if not isinstance(ledger, dict):
-    ledger = {}
-seen = {}
-kept = 0
-for path in sorted(root.iterdir()):
-    if path.is_symlink() or not path.is_dir() or not re.fullmatch(r'runtime-[A-Za-z0-9_-]+', path.name):
-        continue
-    if os.path.realpath(path) in protected:
-        seen[path.name] = now
-        continue
-    if hidden:
-        seen[path.name] = now  # it could be in use, so its 30 days start again
-        kept += 1
-        continue
-    last = ledger.get(path.name)
-    if type(last) in (int, float) and cutoff < last <= now:
-        seen[path.name] = last  # in use within the last 30 days
-        continue
-    try:
-        entries = [path, *path.rglob('*')]
-        if any(entry.is_symlink() for entry in entries):
-            continue
-        if any(entry.stat().st_mtime > cutoff for entry in entries):
-            continue
-        shutil.rmtree(path)
-        print(f'Pruned old runtime copy: {path}')
-    except OSError as exc:
-        print(f'overseer-browser: could not prune old runtime copy {path}: {exc}', file=sys.stderr)
-if kept:
-    print(f'Kept {kept} other runtime copies: this terminal may not read {hidden}, so a browser could still load one of them')
-try:
-    fd, staged = tempfile.mkstemp(prefix='.publish-', dir=str(root.parent))
-    with os.fdopen(fd, 'w', encoding='utf-8') as handle:
-        json.dump(seen, handle, sort_keys=True)
-    os.chmod(staged, 0o600)
-    os.replace(staged, ledger_path)
-except OSError as exc:
-    print(f'overseer-browser: could not record runtime use: {exc}', file=sys.stderr)
-PYPRUNE
+  "$RUNTIME/bin/overseer-browser" __prune-runtimes "$APP_SUPPORT/runtimes" "$RUNTIME" "${references[@]}" ||
     say "Note: old runtime copies were not pruned this time; the install is unaffected" >&2
 }
 
 stage_runtime() {
   mkdir -p "$APP_SUPPORT/runtimes"
   prune_stale_staging
+  resolve_binary
   STAGE="$(mktemp -d "$APP_SUPPORT/runtimes/.stage-XXXXXXXX")"
   trap 'if [ -n "${STAGE:-}" ]; then rm -rf "$STAGE"; fi' EXIT
-  mkdir "$STAGE/native_host" "$STAGE/cli" "$STAGE/extension"
-  for module in __init__ host protocol runtime isolation coalition; do
-    install -m 600 "$ROOT/native_host/$module.py" "$STAGE/native_host/$module.py"
-  done
-  for module in __init__ main internal_qa runtime_discovery evidence recording dom_query temp_outputs updates; do
-    install -m 600 "$ROOT/cli/$module.py" "$STAGE/cli/$module.py"
-  done
+  mkdir "$STAGE/bin" "$STAGE/extension"
+  install -m 700 "$BINARY" "$STAGE/bin/overseer-browser"
+  ln "$STAGE/bin/overseer-browser" "$STAGE/bin/overseer-browser-host"
   [ -f "$EXTENSION_SOURCE/manifest.json" ] || fail "Build the extension first: missing $EXTENSION_SOURCE/manifest.json"
   cp -R "$EXTENSION_SOURCE/." "$STAGE/extension/"
-  # Isolated interpreter excludes checkout/PYTHONPATH; compile without leaving caches.
-  "$PYTHON" -I -B - "$STAGE" "$HOST_PATH" <<'PYVALIDATE'
-import importlib, json, sys
-from pathlib import Path
-root = Path(sys.argv[1])
-sys.path.insert(0, str(root))
-for package in ('native_host', 'cli'):
-    for path in (root / package).glob('*.py'):
-        compile(path.read_bytes(), str(path), 'exec')
-        importlib.import_module(package + '.' + path.stem)
-manifest = json.loads((root / 'extension/manifest.json').read_text())
-assert manifest.get('manifest_version') == 3, 'expected MV3 extension'
-from native_host.runtime import native_manifest
-(root / 'native-manifest.json').write_text(json.dumps(native_manifest(sys.argv[2]), indent=2))
-PYVALIDATE
+  grep -q '"manifest_version": *3' "$STAGE/extension/manifest.json" || fail "expected an MV3 extension in $EXTENSION_SOURCE"
+  "$STAGE/bin/overseer-browser" --version >/dev/null || fail "the native binary does not run on this system"
   RUNTIME="$APP_SUPPORT/runtimes/runtime-${STAGE##*.stage-}"
   mv "$STAGE" "$RUNTIME"
   STAGE=""
   prune_old_runtimes
-  HOST_DIR="$RUNTIME/native_host"
-  CLI_MAIN="$RUNTIME/cli/main.py"
   EXTENSION_DIR="$RUNTIME/extension"
 }
 
 publish_manifest() {
-  atomic_write "$1" <"$RUNTIME/native-manifest.json"
+  "$RUNTIME/bin/overseer-browser" __manifest "$1" "$HOST_PATH" || fail "cannot write the native messaging manifest $1"
 }
 
-# An operator-authorized relay for the everyday Chrome (README: operator relay) registers its own launcher.
+# An operator-authorized relay for the everyday Chrome (docs/usage.md) registers its own launcher.
 # Updating must keep that registration and move the launcher to the new runtime; publishing the generic
 # manifest would silently disconnect the operator's Chrome at its next extension reload.
 relay_registered() {
   [ -f "$RELAY_PATH" ] && [ -f "$MANIFEST" ] || return 1
-  "$PYTHON" -I -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1])).get("path") == sys.argv[2] else 1)' "$MANIFEST" "$RELAY_PATH"
+  grep -qF "\"$RELAY_PATH\"" "$MANIFEST"
 }
 
 keep_operator_relay() {
   local updated
-  updated="$("$PYTHON" -I - "$RELAY_PATH" "$APP_SUPPORT/runtimes" "$RUNTIME" <<'PYRELAY'
-import re, sys
-launcher, runtimes, runtime = sys.argv[1:4]
-text = open(launcher).read()
-pattern = re.escape(runtimes) + r'/runtime-[A-Za-z0-9]+'
-if len(re.findall(pattern, text)) != 1 or '--operator-relay' not in text:
-    sys.exit('operator relay launcher does not name exactly one runtime with --operator-relay: ' + launcher)
-sys.stdout.write(re.sub(pattern, runtime, text))
-PYRELAY
-)" || fail "cannot update the operator relay launcher; registration left unchanged"
+  updated="$(awk -v prefix="$APP_SUPPORT/runtimes/runtime-" -v bin="$RUNTIME/bin/overseer-browser" '
+    index($0, prefix) && /--operator-relay/ {
+      at = index($0, "exec "); if (!at) exit 1
+      print substr($0, 1, at - 1) "exec \"" bin "\" host --operator-relay \"$@\""; found++; next
+    }
+    index($0, prefix) { exit 1 }
+    { print }
+    END { if (found != 1) exit 1 }' "$RELAY_PATH")" ||
+    fail "cannot update the operator relay launcher (it must name one runtime on its --operator-relay line); registration left unchanged"
   printf '%s\n' "$updated" | atomic_write "$RELAY_PATH" 700
-  "$PYTHON" -I -c 'import json,sys; m=json.load(open(sys.argv[1])); m["path"]=sys.argv[2]; print(json.dumps(m, indent=2))' \
-    "$RUNTIME/native-manifest.json" "$RELAY_PATH" | atomic_write "$MANIFEST"
+  "$RUNTIME/bin/overseer-browser" __manifest "$MANIFEST" "$RELAY_PATH" || fail "cannot write the relay manifest"
   say "Kept the operator relay registration: $RELAY_PATH now runs $RUNTIME"
 }
 
@@ -304,7 +201,7 @@ install_host() {
   stage_runtime
   atomic_write "$HOST_PATH" 700 <<EOF
 #!/bin/sh
-exec "$PYTHON" -I -B -c 'import runpy,sys; sys.path.insert(0, sys.argv.pop(1)); runpy.run_module("native_host.host", run_name="__main__")' "$RUNTIME" "\$@"
+exec "$RUNTIME/bin/overseer-browser" host "\$@"
 EOF
   install_manager
   install_cli_launcher
@@ -314,8 +211,10 @@ EOF
     publish_manifest "$MANIFEST"
   fi
   publish_manifest "$TESTING_MANIFEST"
+  # Files of the earlier Python runtime are no longer referenced.
+  rm -rf "$APP_SUPPORT/native_host"
+  rm -f "$CLI_DIR"/*.py
 }
-
 
 install_manager() {
   printf '%s\n' "$ROOT" | atomic_write "$SOURCE_ROOT_PATH"
@@ -386,7 +285,7 @@ install_cli_launcher() {
   atomic_write "$CLI_FALLBACK" 700 <<EOF
 #!/bin/sh
 # OverSeer Browser managed launcher
-exec "$PYTHON" -I -B -c 'import runpy,sys; sys.path.insert(0, sys.argv.pop(1)); runpy.run_module("cli.main", run_name="__main__")' "$RUNTIME" "\$@"
+exec "$RUNTIME/bin/overseer-browser" "\$@"
 EOF
   chmod 700 "$CLI_FALLBACK"
   printf '%s\n' "$CLI_LAUNCHER" | atomic_write "$CLI_LAUNCHER_PATH"
@@ -404,7 +303,7 @@ EOF
   if ! atomic_write "$CLI_LAUNCHER" 700 <<EOF
 #!/bin/sh
 # OverSeer Browser managed launcher
-exec "$PYTHON" -I -B -c 'import runpy,sys; sys.path.insert(0, sys.argv.pop(1)); runpy.run_module("cli.main", run_name="__main__")' "$RUNTIME" "\$@"
+exec "$RUNTIME/bin/overseer-browser" "\$@"
 EOF
   then
     say "CLI launcher is unavailable; preserving preferred path: $CLI_LAUNCHER"
@@ -417,99 +316,11 @@ EOF
 # picks up the update. Refuses while agent sessions or requests are active, and for any folder that is
 # not this extension (manifest key) or is an immutable runtime. Keeps exactly one previous copy.
 refresh_extension() {
-  local runtime
-  runtime="$("$PYTHON" -I -c 'import re,sys; m=re.search(r"\"([^\"]*/runtimes/runtime-[^\"/]+)\"", open(sys.argv[1]).read()); print(m.group(1) if m else "")' "$HOST_PATH" 2>/dev/null || true)"
+  local runtime activity=""
+  runtime="$(sed -n 's|^exec "\(.*/runtimes/runtime-[^"/]*\)/bin/overseer-browser".*|\1|p' "$HOST_PATH" 2>/dev/null || true)"
   [ -n "$runtime" ] && [ -f "$runtime/extension/manifest.json" ] || fail "no installed runtime found; run overseer-browser update first"
-  if [ "${OVERSEER_BROWSER_SKIP_ACTIVITY_CHECK:-}" != 1 ]; then
-    "$CLI_FALLBACK" status --raw-json 2>/dev/null | "$PYTHON" -I -c '
-import json, sys
-try:
-    e = json.load(sys.stdin).get("extension") or {}
-except ValueError:
-    sys.exit(0)
-busy = len(e.get("sessions") or []) + int((e.get("runtime") or {}).get("inflight_requests") or 0)
-if busy:
-    sys.exit("agent sessions or requests are active; refresh the extension when they finish")
-' || fail "refusing to change the loaded extension while it is in use"
-  fi
-  "$PYTHON" -I - "$runtime/extension" "$APP_SUPPORT" "${OVERSEER_BROWSER_LOADED_EXTENSION:-}" <<'PYREFRESH'
-import glob, json, os, shutil, sys, tempfile
-source, app_support, override = sys.argv[1], sys.argv[2], sys.argv[3]
-EXTENSION_ID = 'iabfdeokmilpklblkgccpjlekchfjcno'
-new = json.load(open(os.path.join(source, 'manifest.json')))
-targets = [override] if override else []
-# The folder of the last refresh, for when macOS keeps this terminal out of Chrome's profile.
-record = os.path.join(app_support, 'loaded-extension')
-hidden = []
-if not targets:
-    home = os.path.expanduser('~/Library/Application Support')
-    for browser in glob.glob(home + '/Google/Chrome*'):
-        try:
-            os.listdir(browser)
-        except PermissionError:
-            hidden.append(browser)
-        except OSError:
-            continue
-    for prefs in glob.glob(home + '/Google/Chrome*/*/Secure Preferences') + glob.glob(home + '/Google/Chrome*/*/Preferences'):
-        try:
-            entry = json.load(open(prefs)).get('extensions', {}).get('settings', {}).get(EXTENSION_ID) or {}
-        except PermissionError:
-            hidden.append(prefs)
-            continue
-        except (OSError, ValueError):
-            continue
-        if entry.get('location') == 4 and entry.get('path') and os.path.realpath(entry['path']) not in targets:
-            targets.append(os.path.realpath(entry['path']))
-    if hidden and not targets:
-        try:
-            targets = [line for line in open(record, encoding='utf-8').read().splitlines() if line]
-        except OSError:
-            pass
-        if not targets:
-            sys.exit(f'macOS does not let this terminal read {hidden[0]}, so the folder Chrome loads is unknown. '
-                     'chrome://extensions shows it: Details, "Loaded from". Name it once: '
-                     'OVERSEER_BROWSER_LOADED_EXTENSION="<folder>" overseer-browser refresh-extension')
-        print(f'macOS does not let this terminal read {hidden[0]}; using the folder of the last refresh')
-if not targets:
-    sys.exit('no unpacked OverSeer Browser folder is loaded in Chrome; Load unpacked ' + source + ' once')
-refreshed = []
-for target in targets:
-    target = os.path.realpath(target)
-    if target.startswith(os.path.realpath(os.path.join(app_support, 'runtimes')) + os.sep):
-        print(f'Chrome loads the immutable runtime folder {target}; Load unpacked {source} instead')
-        continue
-    try:
-        current = json.load(open(os.path.join(target, 'manifest.json')))
-    except (OSError, ValueError) as exc:
-        sys.exit(f'{target} has no readable manifest.json ({exc}); not touching it')
-    if current.get('key') != new.get('key') or current.get('name') != new.get('name'):
-        sys.exit(f'{target} is not this extension (manifest key or name differs); not touching it')
-    refreshed.append(target)
-    if current.get('version') == new.get('version'):
-        print(f'{target} already holds {new["version"]}; if Chrome still reports an older version, click Reload on OverSeer Browser in chrome://extensions once')
-        continue
-    parent = os.path.dirname(target)
-    staged = tempfile.mkdtemp(prefix='.overseer-extension-', dir=parent)
-    try:
-        shutil.rmtree(staged); shutil.copytree(source, staged)
-        os.chmod(staged, 0o700)
-        previous = os.path.join(app_support, 'rollback-extension-previous')
-        if os.path.lexists(previous):
-            shutil.rmtree(previous)
-        os.rename(target, previous) if os.stat(parent).st_dev == os.stat(app_support).st_dev else shutil.move(target, previous)
-        os.rename(staged, target)
-    except BaseException:
-        if os.path.exists(staged):
-            shutil.rmtree(staged, ignore_errors=True)
-        raise
-    print(f'Put extension {new["version"]} (was {current.get("version")}) into the folder Chrome loads: {target}')
-    print(f'Previous copy kept at {previous}. Now click Reload on OverSeer Browser in chrome://extensions once.')
-if refreshed:
-    fd, staged = tempfile.mkstemp(prefix='.publish-', dir=app_support)
-    with os.fdopen(fd, 'w', encoding='utf-8') as handle:
-        handle.write(''.join(target + '\n' for target in refreshed))
-    os.replace(staged, record)
-PYREFRESH
+  [ "${OVERSEER_BROWSER_SKIP_ACTIVITY_CHECK:-}" = 1 ] || activity="$CLI_FALLBACK"
+  "$runtime/bin/overseer-browser" __refresh-extension "$runtime/extension" "$APP_SUPPORT" "${OVERSEER_BROWSER_LOADED_EXTENSION:-}" "$activity" || exit 1
 }
 
 reload_chrome() {
@@ -558,7 +369,7 @@ uninstall() {
     say "Preserved unrelated CLI launcher: $CLI_LAUNCHER"
   fi
   rm -f "$MANIFEST" "$TESTING_MANIFEST" "$HOST_PATH" "$TOKEN_PATH" "$SOURCE_ROOT_PATH" "$CLI_LAUNCHER_PATH" "$APP_SUPPORT/loaded-extension"
-  rm -rf "$HOST_DIR" "$CLI_DIR" "$MANAGER_DIR"
+  rm -rf "$APP_SUPPORT/native_host" "$CLI_DIR" "$MANAGER_DIR"
   say "Removed native host and manifest"
   say "If Chrome still shows the extension, remove/reload it from $CHROME_EXTENSIONS_PAGE."
 }

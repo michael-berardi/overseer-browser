@@ -9,7 +9,7 @@
 # (default ~/.local/bin). No sudo, no shell-profile edits; re-running upgrades in place.
 # Local writes are disposable: the download temp folder is removed on exit, and temp or staging
 # leftovers of a killed run are swept by the next install. `overseer-browser update` keeps its own
-# rollback copy in $OVERSEER_BROWSER_HOME/previous (cli/updates.py); this script never touches it.
+# rollback copy in $OVERSEER_BROWSER_HOME/previous (clack/src/updates.cl); this script never touches it.
 # Environment: OVERSEER_BROWSER_HOME, OVERSEER_BROWSER_BIN_DIR, OVERSEER_BROWSER_VERSION (pin, e.g. 0.10.3),
 # OVERSEER_BROWSER_RELEASE_BASE (override the download base URL, used by tests; file:// works).
 set -eu
@@ -134,20 +134,9 @@ main() {
   elif command -v shasum >/dev/null 2>&1; then sha256() { shasum -a 256 "$1" | cut -d' ' -f1; }
   else die "needs sha256sum or shasum to verify the download"; fi
 
-  # Python 3.9+ runs the native host and CLI. Never install a system Python here.
-  if command -v python3 >/dev/null 2>&1 && python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)' 2>/dev/null; then
-    :
-  else
-    case "$(uname -s)" in
-      Darwin) die "Python 3.9 or newer is required and was not found; install it with: brew install python3 (then run this again)" ;;
-      Linux) die "Python 3.9 or newer is required and was not found; install it with: sudo apt-get install -y python3 (or your distribution's equivalent, then run this again)" ;;
-      *) die "Python 3.9 or newer is required and was not found; install it, then run this again" ;;
-    esac
-  fi
-
   case "$(uname -s)" in
     Darwin|Linux) ;;  # the bundled platform installer handles the details
-    *) die "unsupported system $(uname -s); on Windows use install.ps1" ;;
+    *) die "unsupported system $(uname -s); macOS and Linux are supported" ;;
   esac
 
   sweep_install_debris
@@ -169,11 +158,11 @@ main() {
   expect "$TMP/overseer-browser.tar.gz" overseer-browser.tar.gz "$TMP/SHA256SUMS"
   mkdir "$TMP/src"
   tar -xzf "$TMP/overseer-browser.tar.gz" -C "$TMP/src" || die "cannot unpack the download"
-  [ -f "$TMP/src/cli/main.py" ] && [ -f "$TMP/src/native_host/host.py" ] &&
+  [ -f "$TMP/src/VERSION" ] && [ -f "$TMP/src/clack/clack.toml" ] &&
     [ -f "$TMP/src/extension/.output/chrome-mv3/manifest.json" ] ||
     die "the download is not an OverSeer Browser release bundle (built extension or host code is missing)"
-  VERSION=$(sed -n 's/^CLI_VERSION = "\([^"]*\)".*/\1/p' "$TMP/src/cli/main.py" | head -n 1)
-  [ -n "$VERSION" ] || die "cannot read the release version from cli/main.py"
+  VERSION=$(sed -n '1s/^\([0-9][0-9.]*\)$/\1/p' "$TMP/src/VERSION")
+  [ -n "$VERSION" ] || die "cannot read the release version from VERSION"
   REL="$HOME_DIR/releases/release-$VERSION"
 
   finalize_install "$REL" "$VERSION" "$TMP/src"

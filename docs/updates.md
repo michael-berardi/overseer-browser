@@ -63,7 +63,7 @@ asks again.
 
 ## Install safety
 
-`update` downloads the release's `install.sh` (`install.ps1` on Windows) and
+`update` downloads the release's `install.sh` and
 bundle into a temporary folder and checks both against the release's
 `SHA256SUMS` before anything changes; a mismatch installs nothing. It then
 runs that installer on the verified files. The installed release is moved to
@@ -74,8 +74,7 @@ reinstalled. The temporary folder is deleted on success and failure.
 
 - State: one file, `update-check.json` (mode `0600`), in the platform cache
   folder: `~/Library/Caches/overseer-browser` on macOS,
-  `$XDG_CACHE_HOME/overseer-browser` (default `~/.cache/overseer-browser`) on Linux,
-  `%LOCALAPPDATA%\overseer-browser\Cache` on Windows.
+  `$XDG_CACHE_HOME/overseer-browser` (default `~/.cache/overseer-browser`) on Linux.
 - Automatic-update log: `auto-update.log` in the same folder, kept under 256 KB.
 - Rollback copy: at most one, removed after the new version completes its
   first successful command, or after 7 days.

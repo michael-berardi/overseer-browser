@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.12.0 — 2026-12-26
+
+- The CLI and native host are rewritten in Clack and ship as one native binary for macOS (arm64, x86_64). Users no longer need Python.
+- Windows is no longer supported; its installers are removed. Stay on 0.11.8 there.
+- Linux release bundles include a binary only when the release was built with one; otherwise build from source with Clack 0.10.0.
+- `scripts/select-relay.py` is now `overseer-browser select-relay RUNTIME_ROOT`.
+
 ## 0.11.8 — 2026-12-22
 
 - An update never prunes an extension folder that Chrome may still load. When macOS does not let the terminal read Chrome's profile, the installer cannot tell which `runtimes/` copy Chrome uses; it took that for "none" and could remove the one in use after 30 days. It now keeps them all, says why, and starts their 30 days again.

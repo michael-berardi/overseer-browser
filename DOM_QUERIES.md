@@ -79,40 +79,13 @@ native CSS evaluated separately within each root; it cannot cross shadow boundar
   false). Editable covers enabled non-readonly text-like inputs, textarea and
   contenteditable, not trusted keyboard parity.
 
-## Parent integration
+## Where it runs
 
-```python
-from cli import dom_query
+The CLI (`clack/src/domq.cl`) validates the query and sends only the data
+`{action, query, locator, names}` as `dom.query` in the owned session. The
+canonical closure-free function in `extension/src/dom_query.ts` runs in the
+isolated world, top frame only, via `chrome.scripting.executeScript`. No runtime
+eval or Function constructor.
 
-# In the dom branch AFTER global session/tab/request option extraction:
-# Require a non-None owned session_key; never ambient tab/session routing.
-# Reject unrelated --max-nodes and --wait-until options (fixed helper limits).
-def dom_request(command, params):
-    params = dict(params)
-    if tab_id is not None:
-        params['tab_id'] = tab_id
-    return request_once(command, params, timeout=timeout,
-                        request_id=request_id, **request_options)
-
-payload = dom_query.run('dom', args, dom_request)
-_render(payload, json_output, raw_json)
-# exit 0 iff payload.get('ok'), otherwise 1
-```
-
-`request_options` must carry the already-resolved owned `session_key`.
-The helper calls the callback exactly once for valid input, with
-`('dom.query', {'query': DATA})`, where DATA contains action, query, locator,
-and names. The canonical closure-free function in `extension/src/dom_query.ts`
-runs in the isolated world, top frame only, via `chrome.scripting.executeScript`.
-Only validated JSON data crosses the wire; no runtime eval or Function constructor.
-The helper unwraps `response['result']`. Request IDs/timeouts remain CLI-owned.
-
-Focused check:
-
-```sh
-python3 -m unittest discover -s tests -p test_dom_query.py -v
-```
-
-Tests use Python and a small Node DOM double (no installed test dependencies);
-they do not claim real-browser/accessibility/layout validation. No live session
-was used.
+Focused check: `sh scripts/test.sh` and `npm test --prefix extension`. These do
+not claim real-browser, accessibility or layout validation.

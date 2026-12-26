@@ -4,13 +4,11 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-PYTHON="${PYTHON:-python3}"
 # Installed code must be persistent: XDG_RUNTIME_DIR is a tmpfs wiped at
-# logout, so only the runtime socket/token live there (runtime.py owns that
-# directory); the host, CLI copy, and manifest targets install here.
+# logout, so only the runtime socket/token live there (the host owns that
+# directory); the native binary and manifest targets install here.
 APP_SUPPORT="${XDG_DATA_HOME:-$HOME/.local/share}/overseer-browser"
 CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
-HOST_DIR="$APP_SUPPORT/native_host"
 CLI_DIR="$APP_SUPPORT/cli"
 HOST_PATH="$APP_SUPPORT/overseer-browser-native-host"
 CLI_LAUNCHER="${OVERSEER_BROWSER_BIN_DIR:-$HOME/.local/bin}/overseer-browser"
@@ -19,32 +17,42 @@ CLI_MARKER="# OverSeer Browser managed launcher"
 EXTENSION_DIR="$ROOT/chrome-extension"
 EXTENSION_SOURCE="$ROOT/extension/.output/chrome-mv3"
 [ -f "$EXTENSION_SOURCE/manifest.json" ] || EXTENSION_SOURCE="$EXTENSION_DIR"
-GENERATE_MANIFEST="$ROOT/scripts/generate_manifest.py"
 
 say() { printf '%s\n' "$*"; }
 fail() { printf 'overseer-browser: %s\n' "$*" >&2; exit 1; }
 
-PYTHON="$("$PYTHON" -c 'import os,sys; print(os.path.realpath(sys.executable))')" ||
-  fail "Python 3 is required to install the native host"
-[ -x "$PYTHON" ] || fail "resolved Python interpreter is not executable"
+
+# Native binaries: the release bundle ships them; a source checkout builds them with Clack.
+platform() {
+  p_os="$(uname -s | tr '[:upper:]' '[:lower:]')"
+  p_arch="$(uname -m)"
+  case "$p_arch" in aarch64) p_arch=arm64 ;; amd64) p_arch=x86_64 ;; esac
+  printf '%s-%s\n' "$p_os" "$p_arch"
+}
+resolve_binary() {
+  BINARY="$ROOT/bin/$(platform)/overseer-browser"
+  if [ -x "$BINARY" ]; then return 0; fi
+  command -v clack >/dev/null 2>&1 ||
+    fail "this bundle has no binary for $(platform) and Clack is not installed to build one (https://github.com/michael-berardi/clack)"
+  say "Building the native binary with Clack"
+  (cd "$ROOT/clack" && clack build --release --strict .) || fail "clack build failed"
+  BINARY="$ROOT/clack/.clack-out/overseer-browser"
+  [ -x "$BINARY" ] || fail "the build did not produce $BINARY"
+}
 
 private_setup() {
   umask 077
-  mkdir -p "$APP_SUPPORT" "$HOST_DIR" "$CLI_DIR"
-  chmod 700 "$APP_SUPPORT" "$HOST_DIR" "$CLI_DIR"
+  mkdir -p "$APP_SUPPORT"
+  chmod 700 "$APP_SUPPORT"
 }
 
 # Publish individual files by same-directory rename; readers never see partial bytes.
 atomic_write() {
-  "$PYTHON" -c 'import os,sys,tempfile
-from pathlib import Path
-p=Path(sys.argv[1]); p.parent.mkdir(parents=True,exist_ok=True)
-fd,t=tempfile.mkstemp(prefix=".publish-",dir=p.parent)
-try:
- with os.fdopen(fd,"wb") as f: f.write(sys.stdin.buffer.read()); f.flush(); os.fsync(f.fileno())
- os.chmod(t,int(sys.argv[2],8)); os.replace(t,p)
-finally:
- if os.path.exists(t): os.unlink(t)' "$1" "${2:-600}"
+  mkdir -p "$(dirname "$1")" || return 1
+  a_tmp="$(mktemp "$(dirname "$1")/.publish-XXXXXX")" || return 1
+  if cat >"$a_tmp" && chmod "${2:-600}" "$a_tmp" && mv -f "$a_tmp" "$1"; then return 0; fi
+  rm -f "$a_tmp"
+  return 1
 }
 
 # Retention: a run killed before its EXIT trap leaves staging and publish debris;
@@ -78,154 +86,47 @@ prune_old_runtimes() {
       if [ -f "$prefs" ]; then references+=("$prefs"); fi
     done
   done
-  "$PYTHON" -I - "$APP_SUPPORT/runtimes" "$RUNTIME" "${references[@]}" <<'PYPRUNE' ||
-import json, os, re, shutil, sys, tempfile, time
-from pathlib import Path
-
-root, current, *references = sys.argv[1:]
-root = Path(root)
-if not root.is_dir():
-    raise SystemExit(0)
-pattern = re.compile(re.escape(str(root)) + r'/runtime-[A-Za-z0-9_-]+')
-root_real = os.path.realpath(root)
-protected = {os.path.realpath(current)}
-
-
-def protect(reference):
-    # A reference either names the runtime tree itself (the OVERSEER_BROWSER_RUNTIME
-    # override is a directory) or names it inside a file (a launcher or manifest).
-    resolved = os.path.realpath(reference)
-    inner = os.path.relpath(resolved, root_real).split(os.sep)[0]
-    if inner == os.pardir:
-        protected.add(resolved)
-    else:
-        protected.add(os.path.realpath(os.path.join(str(root), inner)))
-
-
-# What may not be read (macOS can keep a terminal out of a browser's profile) could name any tree.
-hidden = None
-for reference in references:
-    if not reference:
-        continue
-    if os.path.isdir(reference):
-        protect(reference)
-        try:
-            os.listdir(reference)
-        except OSError:
-            hidden = hidden or reference
-        continue
-    try:
-        text = Path(reference).read_text(encoding='utf-8', errors='replace')
-    except (FileNotFoundError, NotADirectoryError):
-        continue
-    except OSError:
-        hidden = hidden or reference
-        continue
-    for match in pattern.finditer(text):
-        protect(match.group(0))
-now = time.time()
-cutoff = now - 30 * 24 * 60 * 60
-# When each tree was last in use (named at an install); tree mtimes are never changed.
-ledger_path = root.parent / 'runtimes-last-used.json'
-try:
-    ledger = json.loads(ledger_path.read_text(encoding='utf-8'))
-except (OSError, ValueError):
-    ledger = {}
-if not isinstance(ledger, dict):
-    ledger = {}
-seen = {}
-kept = 0
-for path in sorted(root.iterdir()):
-    if path.is_symlink() or not path.is_dir() or not re.fullmatch(r'runtime-[A-Za-z0-9_-]+', path.name):
-        continue
-    if os.path.realpath(path) in protected:
-        seen[path.name] = now
-        continue
-    if hidden:
-        seen[path.name] = now  # it could be in use, so its 30 days start again
-        kept += 1
-        continue
-    last = ledger.get(path.name)
-    if type(last) in (int, float) and cutoff < last <= now:
-        seen[path.name] = last  # in use within the last 30 days
-        continue
-    try:
-        entries = [path, *path.rglob('*')]
-        if any(entry.is_symlink() for entry in entries):
-            continue
-        if any(entry.stat().st_mtime > cutoff for entry in entries):
-            continue
-        shutil.rmtree(path)
-        print(f'Pruned old runtime copy: {path}')
-    except OSError as exc:
-        print(f'overseer-browser: could not prune old runtime copy {path}: {exc}', file=sys.stderr)
-if kept:
-    print(f'Kept {kept} other runtime copies: this terminal may not read {hidden}, so a browser could still load one of them')
-try:
-    fd, staged = tempfile.mkstemp(prefix='.publish-', dir=str(root.parent))
-    with os.fdopen(fd, 'w', encoding='utf-8') as handle:
-        json.dump(seen, handle, sort_keys=True)
-    os.chmod(staged, 0o600)
-    os.replace(staged, ledger_path)
-except OSError as exc:
-    print(f'overseer-browser: could not record runtime use: {exc}', file=sys.stderr)
-PYPRUNE
+  "$RUNTIME/bin/overseer-browser" __prune-runtimes "$APP_SUPPORT/runtimes" "$RUNTIME" "${references[@]}" ||
     say "Note: old runtime copies were not pruned this time; the install is unaffected" >&2
 }
 
 stage_runtime() {
   mkdir -p "$APP_SUPPORT/runtimes"
   prune_stale_staging
+  resolve_binary
   STAGE="$(mktemp -d "$APP_SUPPORT/runtimes/.stage-XXXXXXXX")"
   trap 'if [ -n "${STAGE:-}" ]; then rm -rf "$STAGE"; fi' EXIT
-  mkdir "$STAGE/native_host" "$STAGE/cli" "$STAGE/extension"
-  for module in __init__ host protocol runtime isolation coalition; do
-    install -m 600 "$ROOT/native_host/$module.py" "$STAGE/native_host/$module.py"
-  done
-  for module in __init__ main internal_qa runtime_discovery evidence recording dom_query temp_outputs updates; do
-    install -m 600 "$ROOT/cli/$module.py" "$STAGE/cli/$module.py"
-  done
+  mkdir "$STAGE/bin" "$STAGE/extension"
+  install -m 700 "$BINARY" "$STAGE/bin/overseer-browser"
+  ln "$STAGE/bin/overseer-browser" "$STAGE/bin/overseer-browser-host"
   [ -f "$EXTENSION_SOURCE/manifest.json" ] || fail "Build the extension first: missing $EXTENSION_SOURCE/manifest.json"
   cp -R "$EXTENSION_SOURCE/." "$STAGE/extension/"
-  # Isolated interpreter excludes checkout/PYTHONPATH; compile without leaving caches.
-  "$PYTHON" -I -B - "$STAGE" "$HOST_PATH" <<'PYVALIDATE'
-import importlib, json, sys
-from pathlib import Path
-root = Path(sys.argv[1])
-sys.path.insert(0, str(root))
-for package in ('native_host', 'cli'):
-    for path in (root / package).glob('*.py'):
-        compile(path.read_bytes(), str(path), 'exec')
-        importlib.import_module(package + '.' + path.stem)
-manifest = json.loads((root / 'extension/manifest.json').read_text())
-assert manifest.get('manifest_version') == 3, 'expected MV3 extension'
-from native_host.runtime import native_manifest
-(root / 'native-manifest.json').write_text(json.dumps(native_manifest(sys.argv[2]), indent=2))
-PYVALIDATE
+  grep -q '"manifest_version": *3' "$STAGE/extension/manifest.json" || fail "expected an MV3 extension in $EXTENSION_SOURCE"
+  "$STAGE/bin/overseer-browser" --version >/dev/null || fail "the native binary does not run on this system"
   RUNTIME="$APP_SUPPORT/runtimes/runtime-${STAGE##*.stage-}"
   mv "$STAGE" "$RUNTIME"
   STAGE=""
   prune_old_runtimes
-  HOST_DIR="$RUNTIME/native_host"
-  CLI_MAIN="$RUNTIME/cli/main.py"
   EXTENSION_DIR="$RUNTIME/extension"
 }
 
 publish_manifest() {
-  atomic_write "$1" <"$RUNTIME/native-manifest.json"
+  "$RUNTIME/bin/overseer-browser" __manifest "$1" "$HOST_PATH" || fail "cannot write the native messaging manifest $1"
 }
 
 install_host() {
   stage_runtime
   atomic_write "$HOST_PATH" 700 <<EOF
 #!/bin/sh
-exec "$PYTHON" -I -B -c 'import runpy,sys; sys.path.insert(0, sys.argv.pop(1)); runpy.run_module("native_host.host", run_name="__main__")' "$RUNTIME" "\$@"
+exec "$RUNTIME/bin/overseer-browser" host "\$@"
 EOF
   atomic_write "$CLI_FALLBACK" 700 <<EOF
 #!/bin/sh
 # OverSeer Browser managed launcher
-exec "$PYTHON" -I -B -c 'import runpy,sys; sys.path.insert(0, sys.argv.pop(1)); runpy.run_module("cli.main", run_name="__main__")' "$RUNTIME" "\$@"
+exec "$RUNTIME/bin/overseer-browser" "\$@"
 EOF
+  # Files of the earlier Python runtime are no longer referenced.
+  rm -rf "$APP_SUPPORT/native_host" "$APP_SUPPORT/cli"
   # Never overwrite a file this installer did not write.
   if [ -e "$CLI_LAUNCHER" ] && [ "$(sed -n '2p' "$CLI_LAUNCHER" 2>/dev/null || true)" != "$CLI_MARKER" ]; then
     say "CLI launcher exists and is not managed; preserving it: $CLI_LAUNCHER"
@@ -236,7 +137,7 @@ EOF
   atomic_write "$CLI_LAUNCHER" 700 <<EOF
 #!/bin/sh
 # OverSeer Browser managed launcher
-exec "$PYTHON" -I -B -c 'import runpy,sys; sys.path.insert(0, sys.argv.pop(1)); runpy.run_module("cli.main", run_name="__main__")' "$RUNTIME" "\$@"
+exec "$RUNTIME/bin/overseer-browser" "\$@"
 EOF
 }
 

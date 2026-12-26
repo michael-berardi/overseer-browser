@@ -4,21 +4,16 @@
 
 ## Requirements
 
-- macOS, Linux, or Windows 10 1803+.
+- macOS or Linux. Windows is not supported.
 - [Chrome for Testing](https://googlechromelabs.github.io/chrome-for-testing/)
   for the default isolated agent browser. On macOS the CLI looks for
   `/Applications/Google Chrome for Testing.app`; set `OVERSEER_BROWSER_CHROME`
   to use another location. The dedicated-browser lifecycle supports macOS and
   Linux.
-- Node.js and npm only for the manual source route below (the one-step
-  installer ships the extension already built, so users need no Node).
-- Python 3.9 or newer for the native host and CLI.
+- Clack 0.10.0, Node.js and npm only for the source routes below (release
+  bundles ship the native binary and the built extension).
 - Any Chromium-family browser (Chrome, Edge, Brave, Chromium) if you also want
   to lend tabs from your everyday browser.
-
-Automatic media cleanup and recording export need POSIX file locking, so they
-are available on macOS and Linux only. On Windows they fail with an explicit
-error rather than leaving temporary data behind.
 
 ## Install
 
@@ -32,21 +27,12 @@ macOS and Linux:
 curl -fsSL https://github.com/michael-berardi/overseer-browser/releases/latest/download/install.sh | sh
 ```
 
-Windows (PowerShell 5.1 or 7; Windows 10 1803+ is experimental):
-
-```powershell
-irm https://github.com/michael-berardi/overseer-browser/releases/latest/download/install.ps1 | iex
-```
-
-The installer downloads the release bundle (`overseer-browser.tar.gz`, or
-`overseer-browser.zip` on Windows) with the extension already built, verifies
-its SHA-256 against `SHA256SUMS` before installing anything, unpacks it into a
-versioned folder under `~/.overseer-browser` (`%LOCALAPPDATA%\OverSeerBrowser`
-on Windows), and runs the platform installer from there. That registers the
-per-user native host and puts `overseer-browser` in `~/.local/bin` (a `.cmd`
-shim in the tool's `bin` folder on Windows, added to your user PATH). It needs
-Python 3.9+ and says exactly how to install it when missing; it never uses
-sudo and never edits shell profiles. It finishes with a version check and
+The installer downloads the release bundle (`overseer-browser.tar.gz`) with the
+native binary and the built extension, verifies its SHA-256 against `SHA256SUMS`
+before installing anything, unpacks it into a versioned folder under
+`~/.overseer-browser`, and runs the platform installer from there. That registers
+the per-user native host and puts `overseer-browser` in `~/.local/bin`. It never
+uses sudo and never edits shell profiles. It finishes with a version check and
 prints the one manual step it cannot do for you: open `chrome://extensions`,
 enable Developer mode, click **Load unpacked** and select the printed
 `~/.overseer-browser/extension` folder (the dedicated agent browser loads the
@@ -61,7 +47,7 @@ staging leftovers of an interrupted run, and macOS/Linux installers prune
 runtime trees nothing uses any more once their files are older than 30 days
 (see the source install below); [PRIVACY.md](../PRIVACY.md) lists every local
 write with its lifetime. Remove by deleting the tool folder
-(`~/.overseer-browser` or `%LOCALAPPDATA%\OverSeerBrowser`), the
+(`~/.overseer-browser`), the
 `overseer-browser` shim in your bin folder, and the native host entries the
 installer printed; then remove the extension from `chrome://extensions`.
 Overrides for tests and pins: `OVERSEER_BROWSER_HOME`, `OVERSEER_BROWSER_BIN_DIR`,
@@ -126,21 +112,6 @@ named by a launcher, native-messaging manifest, browser profile (a folder Chrome
 loads unpacked) or `OVERSEER_BROWSER_RUNTIME`/`OVERSEER_BROWSER_EXTENSION` are
 kept, as are symlinked trees; a later install prunes other copies once their
 files are older than 30 days, counted from the last install that found them in use.
-
-### Windows from source (experimental)
-
-```powershell
-git clone https://github.com/michael-berardi/overseer-browser.git
-cd overseer-browser
-npm ci --prefix extension; npm run build --prefix extension
-powershell -ExecutionPolicy Bypass -File .\scripts\install-windows.ps1
-```
-
-The installer copies the host and CLI into `%LOCALAPPDATA%\OverSeer\browser`
-and registers the native host under HKCU for Chrome, Edge and Brave. Load the
-extension directory printed by the installer from `chrome://extensions` (Developer mode
-→ **Load unpacked**).
-
 
 ### Long runtime paths
 

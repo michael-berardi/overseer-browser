@@ -1,1 +1,0 @@
-"""OverSeer Browser local CLI."""

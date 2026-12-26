@@ -46,3 +46,6 @@ Thumbs.db
 .tmp/
 tmp/
 screenshots/
+
+# Clack build output
+.clack-out/
