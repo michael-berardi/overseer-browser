@@ -1,0 +1,680 @@
+clack-package 1
+936 README.md
+7310 c/unixsocket.c
+213 clack.toml
+11653 src/lib.clack
+
+# unixsocket
+
+Unix sockets with time limits and the identity of the other end.
+
+```
+let fd = unixsocket::connect("/tmp/app.sock", 1000);
+```
+
+## Functions
+
+- `listen(path)` (as `std::net::unix_listen`: mode 0600), `accept(listener, timeout_ms)`, `connect(path, timeout_ms)`.
+- `read(fd, max, timeout_ms)`, `read_exact(fd, count, timeout_ms)`, `write_all(fd, &bytes, timeout_ms)`, `close(fd)`.
+- Errors are `Timeout`, `Closed` or `Broken(text)`; the text has the system's reason. A negative timeout waits.
+- After an error in `read_exact` or `write_all` close the socket: part of the message may be gone.
+- `peer_uid(fd)`, `peer_pid(fd)`, `pair()`, `user_id()`, `process_id()`.
+
+## Does not do
+
+- No datagrams, passed descriptors, abstract names or Windows.
+- Descriptors are non-blocking: do not use them with the `read` and `write` of `std::net`.
+- No async: use a thread for each connection.
+
+## Licence
+
+Apache-2.0, as Clack itself.
+#define _GNU_SOURCE
+#define _DARWIN_C_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <poll.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <time.h>
+#include <unistd.h>
+#include "clack_rt.h"
+
+/* Every descriptor is non-blocking and stays so: poll waits, and nothing else can. A flag that is set for one call and then
+ * put back would be seen by another thread that uses the same socket. Errors are -2 - errno. */
+static int64_t broken(void) { return -2 - (int64_t)errno; }
+
+static void ready_made(int fd) {
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
+    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
+#ifdef SO_NOSIGPIPE
+    int on = 1;
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on);
+#endif
+}
+
+static int64_t now_ms(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+/* Waits until the deadline (negative: for ever). 1 ready, 0 time is up, -1 error. */
+static int wait_for(int fd, short events, int64_t deadline) {
+    for (;;) {
+        int64_t left = deadline < 0 ? -1 : deadline - now_ms();
+        if (deadline >= 0 && left < 0) left = 0;
+        struct pollfd p = {fd, events, 0};
+        int n = poll(&p, 1, left > INT_MAX ? INT_MAX : (int)left);
+        if (n > 0) {
+            if (!(p.revents & POLLNVAL)) return 1;
+            errno = EBADF;
+            return -1;
+        }
+        if (n < 0 && errno != EINTR) return -1;
+        if (!n && left <= INT_MAX) return 0;
+    }
+}
+
+static int64_t deadline_of(int64_t timeout_ms) {
+    return timeout_ms < 0 ? -1 : now_ms() + (timeout_ms > INT64_MAX / 4 ? INT64_MAX / 4 : timeout_ms);
+}
+
+/* The longest path that fits an address. */
+int64_t clk_us_path_max(void) { return (int64_t)sizeof ((struct sockaddr_un *)0)->sun_path - 1; }
+
+ClackString clk_us_reason(int64_t n) { return clack_str_from_cstr(strerror((int)(-2 - n))); }
+
+/* A descriptor, or -1 on timeout. */
+int64_t clk_us_connect(const ClackString *path, int64_t timeout_ms) {
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof addr);
+    if (path->len >= sizeof addr.sun_path) return -2 - ENAMETOOLONG;
+    if (!path->len || memchr(path->data, 0, path->len)) return -2 - EINVAL;
+    addr.sun_family = AF_UNIX;
+    memcpy(addr.sun_path, path->data, path->len);
+    int64_t deadline = deadline_of(timeout_ms);
+    for (;;) {
+        int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+        if (fd < 0) return broken();
+        ready_made(fd);
+        if (!connect(fd, (struct sockaddr *)&addr, sizeof addr)) return fd;
+        int e = errno;
+        if (e == EINPROGRESS) {
+            int ready = wait_for(fd, POLLOUT, deadline);
+            if (ready <= 0) { int we = errno; close(fd); return ready ? -2 - we : -1; }
+            int so_err = 0;
+            socklen_t len = sizeof so_err;
+            if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &len)) { int ge = errno; close(fd); return -2 - ge; }
+            if (!so_err) return fd;
+            e = so_err;
+        }
+        close(fd);
+        if (e != EAGAIN && e != EINTR) return -2 - e;
+        if (deadline >= 0 && now_ms() >= deadline) return -1;
+        struct timespec pause = {0, 2000000};
+        nanosleep(&pause, NULL);
+    }
+}
+
+int64_t clk_us_accept(int64_t listener, int64_t timeout_ms) {
+    int64_t deadline = deadline_of(timeout_ms);
+    if (listener < 0) return -2 - EBADF;
+    /* Another thread may take the connection, or the client may leave, between poll and accept. */
+    int flags = fcntl((int)listener, F_GETFL);
+    if (flags < 0 || (!(flags & O_NONBLOCK) && fcntl((int)listener, F_SETFL, flags | O_NONBLOCK))) return broken();
+    for (;;) {
+        int ready = wait_for((int)listener, POLLIN, deadline);
+        if (ready <= 0) return ready ? broken() : -1;
+        int fd = accept((int)listener, NULL, NULL);
+        if (fd >= 0) { ready_made(fd); return fd; }
+        if (errno != EINTR && errno != EAGAIN && errno != ECONNABORTED) return broken();
+    }
+}
+
+/* What is there, up to max bytes. Count, 0 at the end, -1 on timeout. */
+static int64_t receive(int64_t fd, size_t max, int64_t deadline, ClackVec *out) {
+    if (fd < 0) return -2 - EBADF;
+    for (;;) {
+        int ready = wait_for((int)fd, POLLIN, deadline);
+        if (ready <= 0) return ready ? broken() : -1;
+        ssize_t n = recv((int)fd, out->data + out->len, max, MSG_DONTWAIT);
+        if (n >= 0) { out->len += (size_t)n; return n; }
+        if (errno != EINTR && errno != EAGAIN) return broken();
+    }
+}
+
+int64_t clk_us_read(int64_t fd, int64_t max, int64_t timeout_ms, ClackVec *out) {
+    if (max < 1) max = 1;
+    if (max > 1 << 20) max = 1 << 20;
+    clack_vec_reserve(out, (size_t)max);
+    return receive(fd, (size_t)max, deadline_of(timeout_ms), out);
+}
+
+/* 1 all there, 0 ended early, -1 on timeout. One deadline for the whole. */
+int64_t clk_us_read_exact(int64_t fd, int64_t count, int64_t timeout_ms, ClackVec *out) {
+    if (count < 0 || count > 1 << 28) return -2 - EMSGSIZE;
+    int64_t deadline = deadline_of(timeout_ms);
+    clack_vec_reserve(out, (size_t)count);
+    while (out->len < (size_t)count) {
+        int64_t n = receive(fd, (size_t)count - out->len, deadline, out);
+        if (n <= 0) return n;
+    }
+    return 1;
+}
+
+/* 1 sent, -1 on timeout. */
+int64_t clk_us_write(int64_t fd, const ClackVec *data, int64_t timeout_ms) {
+    int64_t deadline = deadline_of(timeout_ms);
+    size_t done = 0;
+    int kind = 0;
+#ifdef MSG_NOSIGNAL
+    kind |= MSG_NOSIGNAL;
+#endif
+    if (fd < 0) return -2 - EBADF;
+    /* macOS can block in send despite MSG_DONTWAIT, so a socket from elsewhere becomes non-blocking too. */
+    int flags = fcntl((int)fd, F_GETFL);
+    if (flags < 0 || (!(flags & O_NONBLOCK) && fcntl((int)fd, F_SETFL, flags | O_NONBLOCK))) return broken();
+    while (done < data->len) {
+        int ready = wait_for((int)fd, POLLOUT, deadline);
+        if (ready <= 0) return ready ? broken() : -1;
+        ssize_t n = send((int)fd, data->data + done, data->len - done, kind);
+        if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+        if (n < 0) return broken();
+        done += (size_t)n;
+    }
+    return 1;
+}
+
+int64_t clk_us_peer_uid(int64_t fd) {
+#ifdef __linux__
+    struct ucred c;
+    socklen_t len = sizeof c;
+    return getsockopt((int)fd, SOL_SOCKET, SO_PEERCRED, &c, &len) ? -1 : (int64_t)c.uid;
+#else
+    uid_t uid;
+    gid_t gid;
+    return getpeereid((int)fd, &uid, &gid) ? -1 : (int64_t)uid;
+#endif
+}
+
+int64_t clk_us_peer_pid(int64_t fd) {
+#ifdef __linux__
+    struct ucred c;
+    socklen_t len = sizeof c;
+    return getsockopt((int)fd, SOL_SOCKET, SO_PEERCRED, &c, &len) ? -1 : (int64_t)c.pid;
+#else
+    pid_t pid;
+    socklen_t len = sizeof pid;
+    /* SOL_LOCAL and LOCAL_PEERPID from sys/un.h */
+    return getsockopt((int)fd, 0, 2, &pid, &len) ? -1 : (int64_t)pid;
+#endif
+}
+
+int64_t clk_us_user(void) { return (int64_t)geteuid(); }
+int64_t clk_us_pid(void) { return (int64_t)getpid(); }
+
+bool clk_us_pair(ClackVec *out) {
+    int fd[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, fd)) return false;
+    for (int i = 0; i < 2; ++i) {
+        ready_made(fd[i]);
+        int64_t v = fd[i];
+        clack_vec_push_raw(out, &v);
+    }
+    return true;
+}
+
+void clk_us_close(int64_t fd) { if (fd >= 0) close((int)fd); }
+[package]
+name = "unixsocket"
+version = "1.0.0"
+description = "Unix sockets with timeouts, exact reads and the identity of the peer."
+license = "Apache-2.0"
+
+[build]
+c_sources = ["c/unixsocket.c"]
+
+[dependencies]
+// Listening is std::net::unix_listen (mode 0600, replaces only a dead socket). This adds what it lacks.
+extern "C" {
+    #[axiom]
+    fn clk_us_connect(path: &String, timeout_ms: i64) -> i64;
+    #[axiom]
+    fn clk_us_path_max() -> i64;
+    #[axiom]
+    fn clk_us_reason(n: i64) -> String;
+    #[axiom]
+    fn clk_us_accept(listener: i64, timeout_ms: i64) -> i64;
+    #[axiom]
+    fn clk_us_read(fd: i64, max: i64, timeout_ms: i64, out: &mut Vec<u8>) -> i64;
+    #[axiom]
+    fn clk_us_read_exact(fd: i64, count: i64, timeout_ms: i64, out: &mut Vec<u8>) -> i64;
+    #[axiom]
+    fn clk_us_write(fd: i64, data: &Vec<u8>, timeout_ms: i64) -> i64;
+    #[axiom]
+    fn clk_us_peer_uid(fd: i64) -> i64;
+    #[axiom]
+    fn clk_us_peer_pid(fd: i64) -> i64;
+    #[axiom]
+    fn clk_us_user() -> i64;
+    #[axiom]
+    fn clk_us_pid() -> i64;
+    #[axiom]
+    fn clk_us_pair(out: &mut Vec<i64>) -> bool;
+    #[axiom]
+    fn clk_us_close(fd: i64);
+}
+
+pub enum Failure {
+    Timeout,
+    Closed,
+    Broken(String),
+}
+
+fn failure(n: i64, what: &str) -> Failure {
+    if n == -1 {
+        Failure::Timeout
+    } else if n == 0 {
+        Failure::Closed
+    } else {
+        let reason = unsafe {
+            clk_us_reason(n)
+        };
+        Failure::Broken(format!("{}: {}", what, reason))
+    }
+}
+
+/// A listening socket at `path`, readable and writable by this user only.
+pub fn listen(path: &str) -> Result<i64, String> {
+    let most = unsafe {
+        clk_us_path_max()
+    };
+    if path.len() as i64 > most {
+        return Err(format!("cannot listen on '{}': the path is longer than {} bytes", path, most));
+    }
+    let fd = std::net::unix_listen(path.to_string());
+    if fd < 0 {
+        return Err(format!("cannot listen on '{}': another program listens there, or its folder is missing or not writable", path));
+    }
+    Ok(fd)
+}
+
+/// A negative timeout waits for as long as it takes.
+pub fn accept(listener: i64, timeout_ms: i64) -> Result<i64, Failure> {
+    let fd = unsafe {
+        clk_us_accept(listener, timeout_ms)
+    };
+    if fd < 0 {
+        return Err(failure(fd, "cannot accept"));
+    }
+    Ok(fd)
+}
+
+pub fn connect(path: &str, timeout_ms: i64) -> Result<i64, Failure> {
+    let p = path.to_string();
+    let fd = unsafe {
+        clk_us_connect(&p, timeout_ms)
+    };
+    if fd < 0 {
+        return Err(failure(fd, "cannot connect"));
+    }
+    Ok(fd)
+}
+
+/// Whatever has arrived, up to `max` bytes; `Closed` at the end.
+pub fn read(fd: i64, max: i64, timeout_ms: i64) -> Result<Vec<u8>, Failure> {
+    let mut out: Vec<u8> = Vec::new();
+    let n = unsafe {
+        clk_us_read(fd, max, timeout_ms, &mut out)
+    };
+    if n <= 0 {
+        return Err(failure(n, "cannot read"));
+    }
+    Ok(out)
+}
+
+/// Exactly `count` bytes, at most 256 MiB, within one time limit. After an error close the socket: part of the bytes may have
+/// been read.
+pub fn read_exact(fd: i64, count: i64, timeout_ms: i64) -> Result<Vec<u8>, Failure> {
+    let mut out: Vec<u8> = Vec::new();
+    let n = unsafe {
+        clk_us_read_exact(fd, count, timeout_ms, &mut out)
+    };
+    if n <= 0 {
+        return Err(failure(n, "cannot read"));
+    }
+    Ok(out)
+}
+
+/// After an error close the socket: part of the bytes may have been sent.
+pub fn write_all(fd: i64, data: &Vec<u8>, timeout_ms: i64) -> Result<(), Failure> {
+    let n = unsafe {
+        clk_us_write(fd, data, timeout_ms)
+    };
+    if n <= 0 {
+        return Err(failure(n, "cannot write"));
+    }
+    Ok(())
+}
+
+/// The user id of the process at the other end, as the kernel knows it.
+pub fn peer_uid(fd: i64) -> Option<i64> {
+    let n = unsafe {
+        clk_us_peer_uid(fd)
+    };
+    if n < 0 {
+        None
+    } else {
+        Some(n)
+    }
+}
+
+pub fn peer_pid(fd: i64) -> Option<i64> {
+    let n = unsafe {
+        clk_us_peer_pid(fd)
+    };
+    if n < 0 {
+        None
+    } else {
+        Some(n)
+    }
+}
+
+/// The user id and process id of this program.
+pub fn user_id() -> i64 {
+    unsafe {
+        clk_us_user()
+    }
+}
+
+pub fn process_id() -> i64 {
+    unsafe {
+        clk_us_pid()
+    }
+}
+
+/// Two connected sockets.
+pub fn pair() -> Result<(i64, i64), String> {
+    let mut out: Vec<i64> = Vec::new();
+    if !unsafe {
+        clk_us_pair(&mut out)
+    } {
+        return Err("cannot make a socket pair".to_string());
+    }
+    Ok((out[0], out[1]))
+}
+
+pub fn close(fd: i64) {
+    unsafe {
+        clk_us_close(fd)
+    };
+}
+
+fn kind(f: &Failure) -> i64 {
+    match f {
+        Failure::Timeout => 1,
+        Failure::Closed => 2,
+        Failure::Broken(_) => 3,
+    }
+}
+
+#[test]
+fn listen_connect_exchange() {
+    let path = format!("/tmp/clk-us-{}.sock", process_id());
+    let server = listen(&path).unwrap();
+    match accept(server, 20) {
+        Err(f) => assert_eq!(kind(&f), 1),
+        Ok(_) => assert!(false),
+    }
+    let client = connect(&path, 1000).unwrap_or(-1);
+    let peer = accept(server, 1000).unwrap_or(-1);
+    assert!(client >= 0 && peer >= 0);
+    assert_eq!(peer_uid(peer).unwrap(), user_id());
+    assert_eq!(peer_pid(client).unwrap(), process_id());
+    match read(peer, 10, 20) {
+        Err(f) => assert_eq!(kind(&f), 1),
+        Ok(_) => assert!(false),
+    }
+    let data: Vec<u8> = vec![1, 2, 3, 4, 5];
+    assert!(write_all(client, &data, 1000).is_ok());
+    let first = read_exact(peer, 3, 1000);
+    assert!(first.is_ok());
+    let rest = read(peer, 10, 1000);
+    match rest {
+        Ok(r) => assert_eq!(r.len(), 2),
+        Err(_) => assert!(false),
+    }
+    close(client);
+    match read(peer, 10, 1000) {
+        Err(f) => assert_eq!(kind(&f), 2),
+        Ok(_) => assert!(false),
+    }
+    assert!(write_all(peer, &data, 100).is_err());
+    close(peer);
+    close(server);
+    let _ = std::fs::remove_file(path.clone());
+    assert!(!std::fs::exists(path));
+}
+
+#[test]
+fn connect_to_nothing_and_full_buffers() {
+    assert!(connect("/tmp/no-such-clack-socket", 50).is_err());
+    let p = pair().unwrap();
+    let mut big: Vec<u8> = Vec::new();
+    let mut i: i64 = 0;
+    while i < 4000000 {
+        big.push(7);
+        i += 1;
+    }
+    match write_all(p.0, &big, 50) {
+        Err(f) => assert_eq!(kind(&f), 1),
+        Ok(_) => assert!(false),
+    }
+    close(p.0);
+    close(p.1);
+}
+
+fn why(f: &Failure) -> String {
+    match f {
+        Failure::Broken(s) => s.clone(),
+        _ => String::new(),
+    }
+}
+
+#[test]
+fn errors_name_their_cause() {
+    let mut long = "/tmp/".to_string();
+    while long.len() < 200 {
+        long.push('a');
+    }
+    assert!(listen(&long).unwrap_err().contains("longer than"));
+    match connect(&long, 50) {
+        Err(f) => assert!(why(&f).contains("too long")),
+        Ok(_) => assert!(false),
+    }
+    match connect("/tmp/no-such-clack-socket", 50) {
+        Err(f) => assert!(why(&f).contains("No such file")),
+        Ok(_) => assert!(false),
+    }
+    assert!(connect("/tmp/a\0b", 50).is_err());
+    assert!(connect("", 50).is_err());
+    match read(-1, 10, -1) {
+        Err(f) => assert_eq!(kind(&f), 3),
+        Ok(_) => assert!(false),
+    }
+    assert!(accept(-1, -1).is_err());
+}
+
+#[test]
+fn only_this_user_can_open_the_socket() {
+    let path = format!("/tmp/clk-us-mode-{}.sock", process_id());
+    let server = listen(&path).unwrap();
+    let listing = std::process::run("/bin/ls", vec!["-l", path.as_str()]);
+    assert!(listing.stdout.starts_with("srw-------"));
+    // A second listener does not take the place of the first.
+    assert!(listen(&path).is_err());
+    close(server);
+    let again = listen(&path).unwrap();
+    close(again);
+    let _ = std::fs::remove_file(path.clone());
+}
+
+fn send_later(fd: i64) -> i64 {
+    std::time::sleep_ms(200);
+    let data: Vec<u8> = vec![1, 2, 3];
+    if write_all(fd, &data, 1000).is_ok() {
+        1
+    } else {
+        0
+    }
+}
+
+#[test]
+fn a_long_time_limit_is_not_cut_short() {
+    let limits: Vec<i64> = vec![4294967297, 9223372036854775807];
+    for limit in limits {
+        let p = pair().unwrap();
+        let t = std::thread::spawn(send_later, p.1);
+        match read(p.0, 10, limit) {
+            Ok(d) => assert_eq!(d.len(), 3),
+            Err(_) => assert!(false),
+        }
+        assert_eq!(std::thread::join(t), 1);
+        close(p.0);
+        close(p.1);
+    }
+}
+
+fn read_one(fd: i64) -> i64 {
+    match read(fd, 1, 200) {
+        Ok(_) => 1,
+        Err(f) => if kind(&f) == 1 {
+            0
+        } else {
+            100
+        },
+    }
+}
+
+#[test]
+fn two_readers_keep_their_time_limit() {
+    let p = pair().unwrap();
+    let one: Vec<u8> = vec![7];
+    let mut round: i64 = 0;
+    while round < 10 {
+        // One byte wakes both; the one that comes second finds nothing.
+        let a = std::thread::spawn(read_one, p.0);
+        let b = std::thread::spawn(read_one, p.0);
+        std::time::sleep_ms(20);
+        assert!(write_all(p.1, &one, 1000).is_ok());
+        assert_eq!(std::thread::join(a) + std::thread::join(b), 1);
+        round += 1;
+    }
+    close(p.0);
+    close(p.1);
+}
+
+fn accept_one(listener: i64) -> i64 {
+    match accept(listener, 200) {
+        Ok(fd) => {
+            close(fd);
+            1
+        }
+        Err(f) => if kind(&f) == 1 {
+            0
+        } else {
+            100
+        },
+    }
+}
+
+#[test]
+fn two_accepts_keep_their_time_limit() {
+    let path = format!("/tmp/clk-us-two-{}.sock", process_id());
+    let server = listen(&path).unwrap();
+    let mut round: i64 = 0;
+    while round < 10 {
+        let a = std::thread::spawn(accept_one, server);
+        let b = std::thread::spawn(accept_one, server);
+        std::time::sleep_ms(20);
+        let client = connect(&path, 1000).unwrap_or(-1);
+        assert!(client >= 0);
+        assert_eq!(std::thread::join(a) + std::thread::join(b), 1);
+        close(client);
+        round += 1;
+    }
+    close(server);
+    let _ = std::fs::remove_file(path.clone());
+}
+
+fn write_much(fd: i64) -> i64 {
+    let mut data: Vec<u8> = Vec::new();
+    while data.len() < 300000 {
+        data.push(1);
+    }
+    let mut i: i64 = 0;
+    while i < 10 {
+        if write_all(fd, &data, 10000).is_err() {
+            return 0;
+        }
+        i += 1;
+    }
+    1
+}
+
+#[test]
+fn both_directions_at_once() {
+    let p = pair().unwrap();
+    let a = std::thread::spawn(write_much, p.0);
+    let b = std::thread::spawn(write_much, p.0);
+    let c = std::thread::spawn(write_much, p.1);
+    let mut left: i64 = 6000000;
+    let mut back: i64 = 3000000;
+    while left > 0 || back > 0 {
+        if left > 0 {
+            match read(p.1, 65536, 5000) {
+                Ok(d) => left -= d.len() as i64,
+                Err(_) => {
+                    assert!(false);
+                }
+            }
+        }
+        if back > 0 {
+            match read(p.0, 65536, 5000) {
+                Ok(d) => back -= d.len() as i64,
+                Err(_) => {
+                    assert!(false);
+                }
+            }
+        }
+    }
+    assert_eq!(std::thread::join(a) + std::thread::join(b) + std::thread::join(c), 3);
+    assert_eq!(left + back, 0);
+    close(p.0);
+    close(p.1);
+}
+
+#[test]
+fn burst_connects_under_contention() {
+    let path = format!("/tmp/clk-us-burst-{}.sock", process_id());
+    let server = listen(&path).unwrap();
+    let mut clients: Vec<i64> = Vec::new();
+    let mut peers: Vec<i64> = Vec::new();
+    let mut i: i64 = 0;
+    while i < 8 {
+        let c = connect(&path, 2000).unwrap_or(-1);
+        assert!(c >= 0);
+        clients.push(c);
+        let p = accept(server, 2000).unwrap_or(-1);
+        assert!(p >= 0);
+        peers.push(p);
+        i += 1;
+    }
+    for fd in clients { close(fd); }
+    for fd in peers { close(fd); }
+    close(server);
+    let _ = std::fs::remove_file(path);
+}
