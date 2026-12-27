@@ -219,23 +219,92 @@ export async function runWaitFor(tabId: number, condition: WaitCondition, timeou
 }
 
 async function isolatedWaitFor(condition: WaitCondition, timeoutMs: number): Promise<ExecutionEnvelope> {
+  const SKIP_TEXT_TAGS: Record<string, true> = { script: true, style: true, noscript: true, template: true };
   const waitVisible = (element: Element): boolean => {
     if (!(element instanceof HTMLElement)) return false;
     const style = window.getComputedStyle(element);
     const rect = element.getBoundingClientRect();
-    if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0 || rect.width <= 0 || rect.height <= 0) return false;
+    if (
+      style.display === 'none' ||
+      style.visibility === 'hidden' ||
+      style.visibility === 'collapse' ||
+      style.contentVisibility === 'hidden' ||
+      Number(style.opacity) === 0 ||
+      rect.width <= 0 ||
+      rect.height <= 0
+    ) return false;
     let ancestor = element.parentElement;
     while (ancestor) {
       const ancestorStyle = window.getComputedStyle(ancestor);
-      if (ancestorStyle.display === 'none' || ancestorStyle.visibility === 'hidden' || Number(ancestorStyle.opacity) === 0) return false;
+      if (
+        ancestorStyle.display === 'none' ||
+        ancestorStyle.contentVisibility === 'hidden' ||
+        Number(ancestorStyle.opacity) === 0
+      ) return false;
       ancestor = ancestor.parentElement;
     }
     return true;
   };
+  const bodyHasVisibleText = (needle: string): boolean => {
+    const root = document.body ?? document.documentElement;
+    if (!root) return false;
+    if (!root.childNodes || typeof window.getComputedStyle !== 'function') {
+      return (root.textContent ?? '').includes(needle);
+    }
+    let buffer = '';
+    const keepTail = needle.length > 1 ? needle.length - 1 : 0;
+    const maxBuffer = Math.max(4096, needle.length * 2);
+    const stack: Node[] = [root];
+    while (stack.length > 0) {
+      const node = stack.pop()!;
+      if (node.nodeType === 3) {
+        const data = node.nodeValue;
+        if (data) {
+          buffer += data;
+          if (buffer.includes(needle)) return true;
+          if (buffer.length > maxBuffer) buffer = keepTail > 0 ? buffer.slice(-keepTail) : '';
+        }
+        continue;
+      }
+      if (node.nodeType !== 1) continue;
+      const el = node as Element;
+      const tag = el.tagName.toLowerCase();
+      if (SKIP_TEXT_TAGS[tag]) continue;
+      const style = window.getComputedStyle(el);
+      if (style.display === 'none' || style.contentVisibility === 'hidden' || Number(style.opacity) === 0) continue;
+      const selfHidden = style.visibility === 'hidden' || style.visibility === 'collapse';
+      const children: ArrayLike<Node> =
+        tag === 'slot' && typeof (el as HTMLSlotElement).assignedNodes === 'function'
+          ? (el as HTMLSlotElement).assignedNodes({ flatten: true })
+          : el.shadowRoot
+            ? (el.shadowRoot.childNodes ?? [])
+            : el.childNodes;
+      for (let i = children.length - 1; i >= 0; i -= 1) {
+        const child = children[i]!;
+        if (selfHidden && child.nodeType === 3) continue;
+        stack.push(child);
+      }
+    }
+    return false;
+  };
+  const waitDisabled = (element: Element): boolean => {
+    try {
+      if (typeof element.matches === 'function' && element.matches(':disabled')) return true;
+    } catch {
+      // Minimal DOM mocks may not implement :disabled matching.
+    }
+    if ('disabled' in element && Boolean((element as HTMLButtonElement).disabled)) return true;
+    let current: Element | null = element;
+    while (current) {
+      if (current.hasAttribute('inert') || current.getAttribute('aria-disabled') === 'true') return true;
+      current = current.parentElement;
+    }
+    return false;
+  };
   const fail = (code: string, message: string, fallback?: string): ExecutionEnvelope => ({ ok: false, error: { code, message, ...(fallback ? { fallback } : {}) } });
   const matches = (): boolean => {
     if (condition.type === 'text') {
-      const present = (document.body?.textContent ?? '').includes(condition.text);
+      const present = bodyHasVisibleText(condition.text);
       return condition.absent ? !present : present;
     }
     if (condition.type === 'selector') {
@@ -247,11 +316,7 @@ async function isolatedWaitFor(condition: WaitCondition, timeoutMs: number): Pro
       }
       if (condition.state === 'hidden') return element === null || !waitVisible(element);
       if (element === null) return false;
-      if (condition.state === 'enabled') {
-        const disabled = element.getAttribute('aria-disabled') === 'true' ||
-          ('disabled' in element && Boolean((element as HTMLButtonElement).disabled));
-        return waitVisible(element) && !disabled;
-      }
+      if (condition.state === 'enabled') return waitVisible(element) && !waitDisabled(element);
       return waitVisible(element);
     }
     return false;
@@ -264,13 +329,46 @@ async function isolatedWaitFor(condition: WaitCondition, timeoutMs: number): Pro
   let settled = false;
   let observer: MutationObserver | undefined;
   let quietTimer: number | undefined;
+  let throttleTimer: number | undefined;
+  let pollTimer: number | undefined;
+  let listeningAnimations = false;
+  let lastCheck = 0;
   const finish = (envelope: ExecutionEnvelope): void => {
     if (settled) return;
     settled = true;
     observer?.disconnect();
     clearTimeout(quietTimer);
+    clearTimeout(throttleTimer);
+    clearInterval(pollTimer);
     clearTimeout(deadline);
+    if (listeningAnimations && typeof document.removeEventListener === 'function') {
+      document.removeEventListener('transitionend', scheduleCheck, true);
+      document.removeEventListener('animationend', scheduleCheck, true);
+    }
     resolveWait(envelope);
+  };
+  const checkCondition = (): void => {
+    if (settled) return;
+    lastCheck = Date.now();
+    try {
+      if (matches()) finish({ ok: true, value: { matched: true } });
+    } catch {
+      finish(fail('invalid_selector', 'The wait selector is not a valid CSS selector.'));
+    }
+  };
+  const scheduleCheck = (): void => {
+    if (settled) return;
+    const elapsed = Date.now() - lastCheck;
+    if (elapsed >= 25) {
+      clearTimeout(throttleTimer);
+      throttleTimer = undefined;
+      checkCondition();
+    } else if (throttleTimer === undefined) {
+      throttleTimer = setTimeout(() => {
+        throttleTimer = undefined;
+        checkCondition();
+      }, 25 - elapsed) as unknown as number;
+    }
   };
   const deadline = setTimeout(() => {
     finish(fail('wait_timeout', 'The wait condition was not met before its timeout.', 'Observe the page to inspect its current state, then retry with a longer timeout_ms.'));
@@ -285,18 +383,22 @@ async function isolatedWaitFor(condition: WaitCondition, timeoutMs: number): Pro
       observer.observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
       arm();
     } else {
-      // MutationObserver callbacks already batch per microtask; each batch
-      // re-checks the condition once. ponytail: full-body textContent scan per
-      // batch; add throttling if chatty pages measurably stall waits.
-      observer = new MutationObserver(() => {
-        try {
-          if (matches()) finish({ ok: true, value: { matched: true } });
-        } catch {
-          finish(fail('invalid_selector', 'The wait selector is not a valid CSS selector.'));
+      const observeOptions: MutationObserverInit = condition.type === 'text'
+        ? { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ['style', 'class', 'hidden', 'aria-hidden'] }
+        : { subtree: true, childList: true, attributes: true };
+      observer = new MutationObserver(scheduleCheck);
+      observer.observe(document, observeOptions);
+      if (condition.type === 'selector' && (condition.state === 'visible' || condition.state === 'hidden')) {
+        if (typeof document.addEventListener === 'function') {
+          document.addEventListener('transitionend', scheduleCheck, true);
+          document.addEventListener('animationend', scheduleCheck, true);
+          listeningAnimations = true;
         }
-      });
-      observer.observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
-      if (matches()) finish({ ok: true, value: { matched: true } });
+        pollTimer = setInterval(scheduleCheck, 200) as unknown as number;
+      } else if (condition.type === 'text') {
+        pollTimer = setInterval(scheduleCheck, 200) as unknown as number;
+      }
+      checkCondition();
     }
   } catch {
     finish(fail('invalid_selector', 'The wait selector is not a valid CSS selector.'));
@@ -397,6 +499,60 @@ async function isolatedAutomation(action: AutomationAction, dialogToken: string 
     return element instanceof view.HTMLElement;
   };
   const isShadowRoot = (root: Node): root is ShadowRoot => root.nodeType === Node.DOCUMENT_FRAGMENT_NODE && 'host' in root;
+  const collapseWs = (value: string | null | undefined): string => (value ?? '').replace(/\s+/g, ' ').trim();
+  // Per-document isolated-world ref cache stored on globalThis under a
+  // non-enumerable symbol for O(1) Shadow DOM & iframe ref resolution.
+  const getRefCache = (): Map<string, WeakRef<HTMLElement>> | null => {
+    if (typeof WeakRef !== 'function' || typeof WeakMap !== 'function') return null;
+    const key = Symbol.for('overseer.refCache.v1');
+    const host = globalThis as unknown as Record<symbol, WeakMap<Document, Map<string, WeakRef<HTMLElement>>> | undefined>;
+    let byDoc = host[key];
+    if (!byDoc) {
+      byDoc = new WeakMap<Document, Map<string, WeakRef<HTMLElement>>>();
+      try {
+        Object.defineProperty(host, key, { value: byDoc, enumerable: false, configurable: true });
+      } catch {
+        return null;
+      }
+    }
+    let cache = byDoc.get(document);
+    if (!cache) {
+      cache = new Map<string, WeakRef<HTMLElement>>();
+      byDoc.set(document, cache);
+    }
+    return cache;
+  };
+  const isConnectedToTopDocument = (element: HTMLElement): boolean => {
+    if (element.isConnected === false) return false;
+    let currentDoc: Document | null | undefined = element.ownerDocument;
+    if (currentDoc === document) return true;
+    if (!currentDoc) return false;
+    let depth = 0;
+    while (currentDoc && currentDoc !== document) {
+      if (++depth > 32) return false;
+      let frameEl: Element | null = null;
+      try {
+        frameEl = currentDoc.defaultView?.frameElement ?? null;
+      } catch {
+        return false;
+      }
+      if (!frameEl || !frameEl.isConnected) return false;
+      currentDoc = frameEl.ownerDocument;
+    }
+    return currentDoc === document;
+  };
+  const refCache = getRefCache();
+  const cacheRef = (ref: string, element: HTMLElement): void => {
+    if (!refCache) return;
+    if (refCache.size > 4_000) {
+      for (const [key, weak] of refCache) {
+        const target = weak.deref();
+        if (!target || !isConnectedToTopDocument(target)) refCache.delete(key);
+      }
+      if (refCache.size > 4_000) refCache.clear();
+    }
+    refCache.set(ref, new WeakRef(element));
+  };
   function composedAncestor(element: Element): Element | null {
     if (element.parentElement) return element.parentElement;
     const root = element.getRootNode();
@@ -407,26 +563,35 @@ async function isolatedAutomation(action: AutomationAction, dialogToken: string 
       return null;
     }
   }
-  // Visibility verdicts are memoized per synchronous automation pass: page
-  // style cannot change mid-pass, and sibling subtrees share ancestor chains.
-  // A cached `false` is final; a cached `true` from a descendant's ancestor
-  // walk is confirmed by this element's own style/rect checks below.
-  const visibilityCache = new WeakMap<Element, boolean>();
+  // Ancestor-level visibility verdicts are memoized per synchronous pass.
+  // Only ancestor-blocking states (display:none, content-visibility:hidden,
+  // opacity:0, non-HTML, zero-size iframe) are cached here — never
+  // visibility:hidden/collapse, because a descendant can override with
+  // visibility:visible.
+  const ancestorVisibleCache = new WeakMap<Element, boolean>();
   const visible = (element: Element): element is HTMLElement => {
-    if (visibilityCache.get(element) === false) return false;
-    if (!isHtmlElement(element)) return false;
-    const style = elementWindow(element).getComputedStyle(element);
-    const rect = element.getBoundingClientRect();
-    if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0 || rect.width <= 0 || rect.height <= 0) {
-      visibilityCache.set(element, false);
+    if (ancestorVisibleCache.get(element) === false) return false;
+    if (!isHtmlElement(element)) {
+      ancestorVisibleCache.set(element, false);
       return false;
     }
-    if (visibilityCache.get(element) === true) return true;
+    const style = elementWindow(element).getComputedStyle(element);
+    if (style.display === 'none' || style.contentVisibility === 'hidden' || Number(style.opacity) === 0) {
+      ancestorVisibleCache.set(element, false);
+      return false;
+    }
+    if (style.visibility === 'hidden' || style.visibility === 'collapse') return false;
+    const rect = element.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) {
+      if (tagOf(element) === 'iframe') ancestorVisibleCache.set(element, false);
+      return false;
+    }
+    if (ancestorVisibleCache.get(element) === true) return true;
     let verdict = true;
     const path: Element[] = [];
     let ancestor = composedAncestor(element);
     while (ancestor) {
-      const cachedAncestor = visibilityCache.get(ancestor);
+      const cachedAncestor = ancestorVisibleCache.get(ancestor);
       if (cachedAncestor !== undefined) {
         verdict = cachedAncestor;
         break;
@@ -437,7 +602,7 @@ async function isolatedAutomation(action: AutomationAction, dialogToken: string 
         break;
       }
       const ancestorStyle = elementWindow(ancestor).getComputedStyle(ancestor);
-      if (ancestorStyle.display === 'none' || ancestorStyle.visibility === 'hidden' || Number(ancestorStyle.opacity) === 0) {
+      if (ancestorStyle.display === 'none' || ancestorStyle.contentVisibility === 'hidden' || Number(ancestorStyle.opacity) === 0) {
         verdict = false;
         break;
       }
@@ -450,10 +615,8 @@ async function isolatedAutomation(action: AutomationAction, dialogToken: string 
       }
       ancestor = composedAncestor(ancestor);
     }
-    // Every walked ancestor shares this chain's outcome up to the verdict
-    // point; a later direct call on one still re-checks its own style/rect.
-    for (const item of path) visibilityCache.set(item, verdict);
-    visibilityCache.set(element, verdict);
+    for (const item of path) ancestorVisibleCache.set(item, verdict);
+    ancestorVisibleCache.set(element, verdict);
     return verdict;
   };
   const allElements = (): HTMLElement[] => {
@@ -519,31 +682,28 @@ async function isolatedAutomation(action: AutomationAction, dialogToken: string 
     }
     return parts.reverse().join('/');
   };
-  const refFor = (element: Element): string => {
-    const existing = element.getAttribute('data-overseer-ref');
-    if (existing && /^osr-[a-z0-9]+$/.test(existing)) return existing;
-    const ref = stableRef(pathFor(element));
-    element.setAttribute('data-overseer-ref', ref);
-    return ref;
-  };
   // Fast path: snapshot-stamped refs resolve through one native query per
   // document instead of walking every element. Stamped values are
   // contract-bound to `osr-[a-z0-9]+`, so the attribute selector is safe
-  // without escaping. Shadow-DOM hits and unstamped pages fall through to
-  // the full scan below.
+  // without escaping. Shadow-DOM hits use the WeakRef cache above or fall
+  // through to the streaming DFS scan below.
   const queryStampedRef = (ref: string): HTMLElement | null => {
     const visit = (root: Document): HTMLElement | null => {
-      const hit = root.querySelector(`[data-overseer-ref="${ref}"]`);
-      if (hit && isHtmlElement(hit)) return hit;
-      const frames = root.querySelectorAll('iframe');
-      for (let index = 0; index < frames.length; index += 1) {
-        try {
-          const frameDocument = (frames[index] as HTMLIFrameElement).contentDocument;
-          if (!frameDocument) continue;
-          const nested = visit(frameDocument);
-          if (nested) return nested;
-        } catch {
-          // Cross-origin frames are intentionally opaque.
+      if (typeof root.querySelector === 'function') {
+        const hit = root.querySelector(`[data-overseer-ref="${ref}"]`);
+        if (hit && isHtmlElement(hit)) return hit;
+      }
+      if (typeof root.querySelectorAll === 'function') {
+        const frames = root.querySelectorAll('iframe');
+        for (let index = 0; index < frames.length; index += 1) {
+          try {
+            const frameDocument = (frames[index] as HTMLIFrameElement).contentDocument;
+            if (!frameDocument) continue;
+            const nested = visit(frameDocument);
+            if (nested) return nested;
+          } catch {
+            // Cross-origin frames are intentionally opaque.
+          }
         }
       }
       return null;
@@ -551,29 +711,106 @@ async function isolatedAutomation(action: AutomationAction, dialogToken: string 
     return visit(document);
   };
   const findByRef = (ref: string): HTMLElement => {
+    const cached = refCache?.get(ref)?.deref();
+    if (cached && isConnectedToTopDocument(cached) && cached.getAttribute('data-overseer-ref') === ref) {
+      return cached;
+    }
+    if (refCache?.has(ref)) refCache.delete(ref);
     if (/^osr-[a-z0-9]+$/.test(ref)) {
       const stamped = queryStampedRef(ref);
-      if (stamped) return stamped;
-    }
-    const elements = allElements();
-    for (const element of elements) {
-      if (element.getAttribute('data-overseer-ref') === ref) return element;
-    }
-    for (const element of elements) {
-      if (stableRef(pathFor(element)) === ref) {
-        element.setAttribute('data-overseer-ref', ref);
-        return element;
+      if (stamped) {
+        cacheRef(ref, stamped);
+        return stamped;
       }
+    }
+    // Streaming DFS fallback (short-circuits on stamped hit without materializing allElements).
+    let pathFallback: HTMLElement | null = null;
+    if (document.children && document.childElementCount > 0) {
+      type FindFrame = { items: HTMLCollection; index: number; prefix: string; isDocChildren?: boolean };
+      const stack: FindFrame[] = [{ items: document.children, index: 0, prefix: '', isDocChildren: true }];
+      while (stack.length > 0) {
+        const frame = stack[stack.length - 1]!;
+        if (frame.index >= frame.items.length) {
+          stack.pop();
+          continue;
+        }
+        const idx = frame.index;
+        const element = frame.items[idx]!;
+        frame.index += 1;
+        if (!isHtmlElement(element)) continue;
+        const tag = tagOf(element);
+        const elementPath = frame.isDocChildren
+          ? frame.prefix
+          : (frame.prefix ? `${frame.prefix}/${tag}:${idx}` : `${tag}:${idx}`);
+        if (element.getAttribute('data-overseer-ref') === ref) {
+          cacheRef(ref, element);
+          return element;
+        }
+        if (pathFallback === null && stableRef(elementPath) === ref) {
+          pathFallback = element;
+        }
+        if (element.childElementCount > 0) {
+          stack.push({ items: element.children, index: 0, prefix: elementPath });
+        }
+        if (tag === 'iframe' && visible(element)) {
+          try {
+            const frameDocument = (element as HTMLIFrameElement).contentDocument;
+            if (frameDocument && frameDocument.childElementCount > 0) {
+              stack.push({
+                items: frameDocument.children,
+                index: 0,
+                prefix: elementPath ? `${elementPath}/#frame` : '#frame',
+                isDocChildren: true,
+              });
+            }
+          } catch {
+            // Cross-origin frames are intentionally opaque.
+          }
+        }
+        if (element.shadowRoot && element.shadowRoot.childElementCount > 0) {
+          stack.push({
+            items: element.shadowRoot.children,
+            index: 0,
+            prefix: elementPath ? `${elementPath}/#shadow` : '#shadow',
+          });
+        }
+      }
+    } else if (typeof document.querySelectorAll === 'function') {
+      const elements = allElements();
+      for (const element of elements) {
+        if (element.getAttribute('data-overseer-ref') === ref) {
+          cacheRef(ref, element);
+          return element;
+        }
+        if (pathFallback === null && stableRef(pathFor(element)) === ref) {
+          pathFallback = element;
+        }
+      }
+    }
+    if (pathFallback) {
+      pathFallback.setAttribute('data-overseer-ref', ref);
+      cacheRef(ref, pathFallback);
+      return pathFallback;
     }
     return fail('stale_ref', 'The element reference is no longer present in the target document.', 'Observe the page again and retry with a current ref.');
   };
+  const isElementDisabled = (element: HTMLElement): boolean => {
+    try {
+      if (typeof element.matches === 'function' && element.matches(':disabled')) return true;
+    } catch {
+      // Minimal DOM mocks may not implement :disabled matching.
+    }
+    if ('disabled' in element && Boolean((element as HTMLButtonElement).disabled)) return true;
+    return element.getAttribute('aria-disabled') === 'true';
+  };
   const disabledOrInert = (element: HTMLElement): boolean => {
-    if (element.getAttribute('aria-disabled') === 'true' || ('disabled' in element && Boolean((element as HTMLButtonElement).disabled))) return true;
-    let current: Element | null = element;
+    if (isElementDisabled(element)) return true;
+    let current: Element | null = composedAncestor(element);
     while (current) {
-      if (current.hasAttribute('inert')) return true;
+      if (current.hasAttribute('inert') || current.getAttribute('aria-disabled') === 'true') return true;
       current = composedAncestor(current);
     }
+    if (element.hasAttribute('inert')) return true;
     return false;
   };
   const requireInteractable = (element: HTMLElement): void => {
@@ -581,18 +818,22 @@ async function isolatedAutomation(action: AutomationAction, dialogToken: string 
     if (disabledOrInert(element)) fail('element_disabled', 'The target element is disabled or inert.');
   };
   const scrollIntoTopViewport = (element: HTMLElement): void => {
-    element.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'auto' });
+    if (typeof element.scrollIntoView === 'function') {
+      element.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'auto' });
+    }
     let currentDocument = element.ownerDocument;
     while (currentDocument.defaultView?.frameElement) {
       const frame = currentDocument.defaultView.frameElement as HTMLElement;
-      frame.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'auto' });
+      if (typeof frame.scrollIntoView === 'function') {
+        frame.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'auto' });
+      }
       currentDocument = frame.ownerDocument;
     }
   };
   const topViewportRect = (element: HTMLElement): RectResult => {
     const rect = element.getBoundingClientRect();
-    let left = rect.left;
-    let top = rect.top;
+    let left = rect.left ?? 0;
+    let top = rect.top ?? 0;
     let width = rect.width;
     let height = rect.height;
     let currentDocument = element.ownerDocument;
@@ -601,13 +842,73 @@ async function isolatedAutomation(action: AutomationAction, dialogToken: string 
       const frameRect = frame.getBoundingClientRect();
       const scaleX = frame.offsetWidth > 0 ? frameRect.width / frame.offsetWidth : 1;
       const scaleY = frame.offsetHeight > 0 ? frameRect.height / frame.offsetHeight : 1;
-      left = frameRect.left + frame.clientLeft * scaleX + left * scaleX;
-      top = frameRect.top + frame.clientTop * scaleY + top * scaleY;
+      left = (frameRect.left ?? 0) + (frame.clientLeft ?? 0) * scaleX + left * scaleX;
+      top = (frameRect.top ?? 0) + (frame.clientTop ?? 0) * scaleY + top * scaleY;
       width *= scaleX;
       height *= scaleY;
       currentDocument = frame.ownerDocument;
     }
     return { left, top, width, height };
+  };
+  const accessibleName = (element: HTMLElement, tag: string): string | undefined => {
+    const labelledBy = element.getAttribute('aria-labelledby');
+    if (labelledBy) {
+      const root = element.getRootNode() as Document | ShadowRoot;
+      if (root && typeof root.getElementById === 'function') {
+        const parts: string[] = [];
+        for (const id of labelledBy.trim().split(/\s+/)) {
+          if (!id) continue;
+          const target = root.getElementById(id);
+          const piece = collapseWs(target?.textContent);
+          if (piece) parts.push(piece);
+        }
+        if (parts.length > 0) return parts.join(' ');
+      }
+    }
+    const ariaLabel = collapseWs(element.getAttribute('aria-label'));
+    if (ariaLabel) return ariaLabel;
+    const labels = (element as HTMLInputElement).labels;
+    if (labels && labels.length > 0) {
+      const parts: string[] = [];
+      for (let i = 0; i < labels.length; i += 1) {
+        const piece = collapseWs(labels[i]?.textContent);
+        if (piece) parts.push(piece);
+      }
+      if (parts.length > 0) return parts.join(' ');
+    }
+    const placeholder = collapseWs(element.getAttribute('placeholder'));
+    if (placeholder) return placeholder;
+    const alt = collapseWs(element.getAttribute('alt'));
+    if (alt) return alt;
+    const title = collapseWs(element.getAttribute('title'));
+    if (title) return title;
+    if (tag === 'input') {
+      const input = element as HTMLInputElement;
+      if (input.type === 'submit' || input.type === 'button' || input.type === 'reset') {
+        const val = collapseWs(input.value);
+        if (val) return val;
+      }
+    }
+    const nameAttr = collapseWs(element.getAttribute('name'));
+    if (nameAttr) return nameAttr;
+    return undefined;
+  };
+  const directTextOf = (element: HTMLElement): string => {
+    const childNodes = element.childNodes;
+    if (!childNodes || childNodes.length === 0) return '';
+    let out = '';
+    let sawElementSinceText = false;
+    for (let i = 0; i < childNodes.length; i += 1) {
+      const child = childNodes[i]!;
+      if (child.nodeType === 3 && child.nodeValue) {
+        if (sawElementSinceText && out) out += ' ';
+        out += child.nodeValue;
+        sawElementSinceText = false;
+      } else if (child.nodeType === 1) {
+        sawElementSinceText = true;
+      }
+    }
+    return out.replace(/\s+/g, ' ').trim();
   };
   const deepActiveElement = (): HTMLElement => {
     let active: Element | null = document.activeElement;
@@ -632,8 +933,9 @@ async function isolatedAutomation(action: AutomationAction, dialogToken: string 
     return active && isHtmlElement(active) ? active : document.body;
   };
   const focusNext = (current: HTMLElement, reverse = false): void => {
+    const focusableTags = new Set(['a', 'button', 'input', 'select', 'textarea', 'summary']);
     const candidates = allElements().filter((candidate) => (
-      ['a', 'button', 'input', 'select', 'textarea', 'summary'].includes(tagOf(candidate)) || candidate.hasAttribute('tabindex')
+      focusableTags.has(tagOf(candidate)) || candidate.hasAttribute('tabindex')
     )).filter((candidate) => visible(candidate) && candidate.tabIndex >= 0 && !disabledOrInert(candidate));
     if (candidates.length === 0) return;
     const currentIndex = candidates.indexOf(current);
@@ -736,65 +1038,99 @@ async function isolatedAutomation(action: AutomationAction, dialogToken: string 
     try {
       if (action.kind === 'snapshot' || action.kind === 'observe') {
         const maxNodes = Math.min(Math.max(action.maxNodes ?? 200, 1), 500);
-        const actionableTags = ['button', 'input', 'select', 'textarea', 'summary'];
-        const actionableRoles = ['button', 'checkbox', 'combobox', 'link', 'menuitem', 'option', 'radio', 'searchbox', 'slider', 'spinbutton', 'switch', 'tab', 'textbox'];
-        const semanticTags = ['address', 'article', 'aside', 'details', 'figcaption', 'figure', 'footer', 'form', 'header', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'main', 'nav', 'section', 'table'];
-        type SnapshotCandidate = { element: HTMLElement; tag: string; role?: string; name?: string; href?: string };
+        const actionableTags = new Set(['button', 'input', 'select', 'textarea', 'summary']);
+        const actionableRoles = new Set(['button', 'checkbox', 'combobox', 'link', 'menuitem', 'option', 'radio', 'searchbox', 'slider', 'spinbutton', 'switch', 'tab', 'textbox']);
+        const semanticTags = new Set(['address', 'article', 'aside', 'details', 'figcaption', 'figure', 'footer', 'form', 'header', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'main', 'nav', 'section', 'table']);
+        const fullTextTags = new Set(['a', 'button', 'summary', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'label', 'option']);
+        const implicitRoles: Record<string, string> = {
+          button: 'button',
+          textarea: 'textbox',
+          nav: 'navigation',
+          main: 'main',
+          header: 'banner',
+          footer: 'contentinfo',
+          aside: 'complementary',
+          form: 'form',
+          ul: 'list',
+          ol: 'list',
+          li: 'listitem',
+          img: 'img',
+        };
+        type SnapshotCandidate = { element: HTMLElement; path: string; priority: 0 | 1 | 2; tag: string; role?: string; name?: string; href?: string };
         // Priority has only three values; buckets preserve DOM order without sorting every visible node.
         const buckets: [SnapshotCandidate[], SnapshotCandidate[], SnapshotCandidate[]] = [[], [], []];
-        // Depth-first walk in document order: shadow roots and same-origin
-        // frame documents are entered at their host's position, matching the
-        // previous flattened querySelectorAll order. A subtree under a
-        // display:none, visibility:hidden, or opacity:0 container cannot
-        // produce a candidate under the snapshot's visibility rules, so the
-        // walk prunes it without computing per-descendant styles or boxes —
-        // large hidden menus and modals cost nothing. Each visible-chain
-        // element pays exactly one computed style and one rect.
-        const stack: { items: HTMLCollection; index: number }[] = [];
-        if (document.childElementCount > 0) stack.push({ items: document.children, index: 0 });
+        // Depth-first walk in document order carrying `path` in O(1) on each
+        // stack frame. Subtrees under display:none, content-visibility:hidden,
+        // or opacity:0 are pruned immediately; visibility:hidden/collapse skips
+        // emitting the element itself while still descending so CSS
+        // visibility:visible overrides on descendants remain discoverable.
+        type WalkFrame = { items: HTMLCollection; index: number; prefix: string; isDocChildren?: boolean };
+        const stack: WalkFrame[] = [];
+        if (document.childElementCount > 0) stack.push({ items: document.children, index: 0, prefix: '', isDocChildren: true });
         while (stack.length > 0) {
+          if (buckets[0].length >= maxNodes) break;
           const frame = stack[stack.length - 1]!;
           if (frame.index >= frame.items.length) {
             stack.pop();
             continue;
           }
-          const element = frame.items[frame.index]!;
+          const idx = frame.index;
+          const element = frame.items[idx]!;
           frame.index += 1;
-          // Non-HTML subtrees (SVG, MathML, including foreignObject content)
-          // were never snapshot candidates: the previous visibility rule
-          // rejected any element with a non-HTML composed ancestor. Skipping
-          // the whole subtree preserves that exactly and prunes the work.
           if (!isHtmlElement(element)) continue;
           const style = elementWindow(element).getComputedStyle(element);
-          if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) continue;
+          if (style.display === 'none' || style.contentVisibility === 'hidden' || Number(style.opacity) === 0) continue;
           const tag = tagOf(element);
+          const elementPath = frame.isDocChildren
+            ? frame.prefix
+            : (frame.prefix ? `${frame.prefix}/${tag}:${idx}` : `${tag}:${idx}`);
           const rect = element.getBoundingClientRect();
           const rendered = rect.width > 0 && rect.height > 0;
-          if (rendered) {
+          const selfVisible = rendered && style.visibility !== 'hidden' && style.visibility !== 'collapse';
+          if (selfVisible && tag !== 'html' && tag !== 'body') {
             const role = element.getAttribute('role') ?? undefined;
-            const name = element.getAttribute('aria-label') ?? element.getAttribute('name') ?? undefined;
             const href = tag === 'a' ? (element as HTMLAnchorElement).href : undefined;
-            const priority: 0 | 1 | 2 = actionableTags.includes(tag) || (tag === 'a' && Boolean(href)) ||
-              (role !== undefined && actionableRoles.includes(role.toLowerCase()))
-              ? 0
-              : (role || name || semanticTags.includes(tag)) ? 1 : 2;
-            buckets[priority].push({ element, tag, ...(role ? { role } : {}), ...(name ? { name } : {}), ...(href ? { href } : {}) });
+            const isActionable = actionableTags.has(tag) || (tag === 'a' && Boolean(href)) ||
+              (role !== undefined && actionableRoles.has(role.toLowerCase()));
+            const p01Full = buckets[0].length + buckets[1].length >= maxNodes;
+            if (isActionable) {
+              const name = accessibleName(element, tag);
+              buckets[0].push({ element, path: elementPath, priority: 0, tag, ...(role ? { role } : {}), ...(name ? { name } : {}), ...(href ? { href } : {}) });
+              if (buckets[0].length >= maxNodes) break;
+            } else if (!p01Full) {
+              const name = accessibleName(element, tag);
+              const priority: 1 | 2 = (role || name || semanticTags.has(tag)) ? 1 : 2;
+              if (priority === 1 || buckets[0].length + buckets[1].length + buckets[2].length < maxNodes) {
+                buckets[priority].push({ element, path: elementPath, priority, tag, ...(role ? { role } : {}), ...(name ? { name } : {}), ...(href ? { href } : {}) });
+              }
+            }
           }
           // Light children are pushed first so shadow and frame contents
           // (stack is LIFO) are visited at the host's document position.
-          if (element.childElementCount > 0) stack.push({ items: element.children, index: 0 });
+          if (element.childElementCount > 0) {
+            stack.push({ items: element.children, index: 0, prefix: elementPath });
+          }
           if (tag === 'iframe' && rendered) {
             try {
               const frameDocument = (element as HTMLIFrameElement).contentDocument;
               if (frameDocument && frameDocument.childElementCount > 0) {
-                stack.push({ items: frameDocument.children, index: 0 });
+                stack.push({
+                  items: frameDocument.children,
+                  index: 0,
+                  prefix: elementPath ? `${elementPath}/#frame` : '#frame',
+                  isDocChildren: true,
+                });
               }
             } catch {
               // Cross-origin frames are intentionally opaque.
             }
           }
           if (element.shadowRoot && element.shadowRoot.childElementCount > 0) {
-            stack.push({ items: element.shadowRoot.children, index: 0 });
+            stack.push({
+              items: element.shadowRoot.children,
+              index: 0,
+              prefix: elementPath ? `${elementPath}/#shadow` : '#shadow',
+            });
           }
         }
         const ordered: SnapshotCandidate[] = [];
@@ -805,18 +1141,69 @@ async function isolatedAutomation(action: AutomationAction, dialogToken: string 
           }
           if (ordered.length >= maxNodes) break;
         }
-        return succeed(ordered.map((candidate) => {
-          const rawText = candidate.element.innerText?.replace(/\s+/g, ' ').trim();
+        // Pass 1 (pure reads — zero DOM writes so innerText never triggers interleaved reflows):
+        // Reserve unique existing stamped refs first so DOM prepends keep stable refs intact.
+        const reservedOwner = new Map<string, HTMLElement>();
+        for (const candidate of ordered) {
+          const existing = candidate.element.getAttribute('data-overseer-ref');
+          if (existing && /^osr-[a-z0-9]+$/.test(existing) && !reservedOwner.has(existing)) {
+            reservedOwner.set(existing, candidate.element);
+          }
+        }
+        const usedRefs = new Set<string>(reservedOwner.keys());
+        const toStamp: Array<[HTMLElement, string]> = [];
+        const resolvedRefs: Array<[HTMLElement, string]> = [];
+        const nodes: SnapshotNode[] = ordered.map((candidate) => {
+          const existing = candidate.element.getAttribute('data-overseer-ref');
+          let ref: string;
+          if (existing && reservedOwner.get(existing) === candidate.element) {
+            ref = existing;
+          } else {
+            ref = stableRef(candidate.path);
+            let suffix = 1;
+            while (usedRefs.has(ref)) {
+              ref = stableRef(`${candidate.path}#${suffix}`);
+              suffix += 1;
+            }
+            usedRefs.add(ref);
+            toStamp.push([candidate.element, ref]);
+          }
+          resolvedRefs.push([candidate.element, ref]);
+          const useDirectText = candidate.priority !== 0 && candidate.element.childElementCount > 0 && !fullTextTags.has(candidate.tag);
+          const isLeaf = candidate.element.childElementCount === 0 && !candidate.element.shadowRoot;
+          const rawText = useDirectText
+            ? directTextOf(candidate.element)
+            : isLeaf
+              ? collapseWs(candidate.element.textContent)
+              : collapseWs(candidate.element.innerText);
+          const name = candidate.name ? candidate.name.slice(0, 300) : undefined;
+          const text = rawText ? rawText.slice(0, 500) : undefined;
+          const emitText = text && text !== name ? text : undefined;
+          const implicitRole = candidate.tag === 'a'
+            ? (candidate.href || candidate.element.hasAttribute('href') ? 'link' : undefined)
+            : implicitRoles[candidate.tag];
+          const emitRole = candidate.role && candidate.role.trim().toLowerCase() !== implicitRole ? candidate.role : undefined;
+          const disabled = isElementDisabled(candidate.element);
           return {
-            ref: refFor(candidate.element),
+            ref,
             tag: candidate.tag,
-            ...(candidate.role ? { role: candidate.role } : {}),
-            ...(candidate.name ? { name: candidate.name.slice(0, 300) } : {}),
-            ...(rawText ? { text: rawText.slice(0, 500) } : {}),
-            ...((candidate.tag === 'button' || candidate.tag === 'input') ? { disabled: Boolean((candidate.element as HTMLButtonElement).disabled) } : {}),
+            ...(emitRole ? { role: emitRole } : {}),
+            ...(name ? { name } : {}),
+            ...(emitText ? { text: emitText } : {}),
+            ...(disabled ? { disabled: true } : {}),
             ...(candidate.href ? { href: candidate.href.slice(0, 1_000) } : {}),
           } satisfies SnapshotNode;
-        }));
+        });
+        // Pass 2 (pure writes): stamp new/disambiguated refs & populate O(1) cache.
+        for (let i = 0; i < toStamp.length; i += 1) {
+          const [element, ref] = toStamp[i]!;
+          element.setAttribute('data-overseer-ref', ref);
+        }
+        for (let i = 0; i < resolvedRefs.length; i += 1) {
+          const [element, ref] = resolvedRefs[i]!;
+          cacheRef(ref, element);
+        }
+        return succeed(nodes);
       }
       if (action.kind === 'element_rect') {
         const element = findByRef(action.ref);
@@ -835,7 +1222,35 @@ async function isolatedAutomation(action: AutomationAction, dialogToken: string 
       if (action.kind === 'click') {
         const element = findByRef(action.ref);
         requireInteractable(element);
-        element.focus();
+        if (typeof window.innerWidth === 'number' && typeof window.innerHeight === 'number') {
+          const initialRect = topViewportRect(element);
+          const inViewport = initialRect.left + initialRect.width > 0 && initialRect.top + initialRect.height > 0 &&
+            initialRect.left < window.innerWidth && initialRect.top < window.innerHeight;
+          if (!inViewport) scrollIntoTopViewport(element);
+        }
+        const rect = element.getBoundingClientRect();
+        const view = elementWindow(element);
+        const clientX = (rect.left ?? 0) + rect.width / 2;
+        const clientY = (rect.top ?? 0) + rect.height / 2;
+        const downInit = { bubbles: true, cancelable: true, button: 0, buttons: 1, clientX, clientY };
+        const upInit = { bubbles: true, cancelable: true, button: 0, buttons: 0, clientX, clientY };
+        const pointerProps = { pointerId: 1, pointerType: 'mouse', isPrimary: true };
+        if (typeof view.PointerEvent === 'function') {
+          element.dispatchEvent(new view.PointerEvent('pointerdown', { ...downInit, ...pointerProps }));
+        }
+        let mousedownAllowed = true;
+        if (typeof view.MouseEvent === 'function') {
+          mousedownAllowed = element.dispatchEvent(new view.MouseEvent('mousedown', downInit));
+        }
+        if (mousedownAllowed) {
+          element.focus();
+        }
+        if (typeof view.PointerEvent === 'function') {
+          element.dispatchEvent(new view.PointerEvent('pointerup', { ...upInit, ...pointerProps }));
+        }
+        if (typeof view.MouseEvent === 'function') {
+          element.dispatchEvent(new view.MouseEvent('mouseup', upInit));
+        }
         element.click();
         return succeed({ changed: true });
       }
@@ -844,9 +1259,25 @@ async function isolatedAutomation(action: AutomationAction, dialogToken: string 
         requireInteractable(element);
         const rect = element.getBoundingClientRect();
         const view = elementWindow(element);
-        const eventInit = { bubbles: true, cancelable: true, clientX: rect.left + rect.width / 2, clientY: rect.top + rect.height / 2 };
-        element.dispatchEvent(new view.MouseEvent('mouseover', eventInit));
-        element.dispatchEvent(new view.MouseEvent('mousemove', eventInit));
+        const clientX = (rect.left ?? 0) + rect.width / 2;
+        const clientY = (rect.top ?? 0) + rect.height / 2;
+        const bubblingInit = { bubbles: true, cancelable: true, clientX, clientY };
+        const nonBubblingInit = { bubbles: false, cancelable: false, clientX, clientY };
+        const pointerProps = { pointerId: 1, pointerType: 'mouse', isPrimary: true };
+        if (typeof view.PointerEvent === 'function') {
+          element.dispatchEvent(new view.PointerEvent('pointerover', { ...bubblingInit, ...pointerProps }));
+          element.dispatchEvent(new view.PointerEvent('pointerenter', { ...nonBubblingInit, ...pointerProps }));
+        }
+        if (typeof view.MouseEvent === 'function') {
+          element.dispatchEvent(new view.MouseEvent('mouseover', bubblingInit));
+          element.dispatchEvent(new view.MouseEvent('mouseenter', nonBubblingInit));
+        }
+        if (typeof view.PointerEvent === 'function') {
+          element.dispatchEvent(new view.PointerEvent('pointermove', { ...bubblingInit, ...pointerProps }));
+        }
+        if (typeof view.MouseEvent === 'function') {
+          element.dispatchEvent(new view.MouseEvent('mousemove', bubblingInit));
+        }
         return succeed({ changed: true });
       }
       if (action.kind === 'fill' || action.kind === 'type') {
@@ -883,10 +1314,23 @@ async function isolatedAutomation(action: AutomationAction, dialogToken: string 
         requireInteractable(element);
         if (tagOf(element) !== 'select') return fail('invalid_target', 'The target element is not a select control.');
         const select = element as HTMLSelectElement;
-        const option = Array.from(select.options).find((candidate) => candidate.value === action.value && !candidate.disabled);
+        const optionDisabled = (candidate: HTMLOptionElement): boolean => {
+          if (candidate.disabled) return true;
+          try {
+            if (typeof candidate.matches === 'function' && candidate.matches(':disabled')) return true;
+          } catch {
+            // Minimal DOM mocks may not implement :disabled matching.
+          }
+          return false;
+        };
+        const option = Array.from(select.options).find((candidate) => candidate.value === action.value && !optionDisabled(candidate));
         if (!option) return fail('invalid_select_option', 'The requested select option is unavailable or disabled.');
-        select.value = option.value;
         const view = elementWindow(element);
+        const selectSetter = view.HTMLSelectElement?.prototype
+          ? Object.getOwnPropertyDescriptor(view.HTMLSelectElement.prototype, 'value')?.set
+          : undefined;
+        if (selectSetter) selectSetter.call(select, option.value);
+        else select.value = option.value;
         select.dispatchEvent(new view.Event('input', { bubbles: true }));
         select.dispatchEvent(new view.Event('change', { bubbles: true }));
         return succeed({ changed: true });
@@ -919,23 +1363,35 @@ async function isolatedAutomation(action: AutomationAction, dialogToken: string 
         };
         const allowed = element.dispatchEvent(new view.KeyboardEvent('keydown', init));
         if (allowed) {
+          const tag = tagOf(element);
           if (chordKey === 'Enter') {
-            const form = element.closest('form') as HTMLFormElement | null;
-            if (form) form.requestSubmit();
-            else if (tagOf(element) === 'button' || element.getAttribute('role') === 'button') element.click();
+            if (tag === 'a' && element.hasAttribute('href')) {
+              element.click();
+            } else if (tag !== 'textarea') {
+              const form = element.closest('form') as HTMLFormElement | null;
+              if (form) form.requestSubmit();
+              else if (tag === 'button' || element.getAttribute('role') === 'button') element.click();
+            }
           } else if (chordKey === ' ' || chordKey === 'Spacebar') {
-            if (tagOf(element) === 'button' || element.getAttribute('role') === 'button') element.click();
+            if (tag === 'button' || element.getAttribute('role') === 'button') element.click();
           } else if (chordKey === 'Tab') {
             focusNext(element, shift);
-          } else if ((chordKey === 'Backspace' || chordKey === 'Delete') && ['input', 'textarea'].includes(tagOf(element))) {
+          } else if ((chordKey === 'Backspace' || chordKey === 'Delete') && (tag === 'input' || tag === 'textarea')) {
             const textControl = element as HTMLInputElement | HTMLTextAreaElement;
             const start = textControl.selectionStart ?? textControl.value.length;
             const end = textControl.selectionEnd ?? start;
             const from = chordKey === 'Backspace' && start === end ? Math.max(0, start - 1) : start;
             const to = chordKey === 'Delete' && start === end ? Math.min(textControl.value.length, end + 1) : end;
             setTextValue(textControl, `${textControl.value.slice(0, from)}${textControl.value.slice(to)}`);
-            textControl.setSelectionRange(from, from);
-            textControl.dispatchEvent(new view.InputEvent('input', { bubbles: true, inputType: 'deleteContentBackward' }));
+            try {
+              textControl.setSelectionRange(from, from);
+            } catch {
+              // Input types such as email and number do not support setSelectionRange.
+            }
+            textControl.dispatchEvent(new view.InputEvent('input', {
+              bubbles: true,
+              inputType: chordKey === 'Delete' ? 'deleteContentForward' : 'deleteContentBackward',
+            }));
           }
         }
         element.dispatchEvent(new view.KeyboardEvent('keyup', init));
@@ -951,14 +1407,15 @@ async function isolatedAutomation(action: AutomationAction, dialogToken: string 
       }
       if (action.kind === 'upload') {
         const input = findByRef(action.ref);
-        requireInteractable(input);
+        if (disabledOrInert(input)) fail('element_disabled', 'The target element is disabled or inert.');
         if (tagOf(input) !== 'input' || (input as HTMLInputElement).type !== 'file') {
           return fail('invalid_upload_target', 'The target element is not a file input.');
         }
         const view = elementWindow(input);
         const files = action.files.map((file) => {
           const binary = view.atob(file.contentBase64);
-          const bytes = Uint8Array.from(binary, (character) => character.charCodeAt(0));
+          const bytes = new Uint8Array(binary.length);
+          for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
           return new view.File([bytes], file.filename, { type: file.mimeType });
         });
         const transfer = new view.DataTransfer();
@@ -988,8 +1445,21 @@ async function isolatedAutomation(action: AutomationAction, dialogToken: string 
   observer.observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
   try {
     const result = execute();
-    // Flush one macrotask so microtask-batched framework reactions are counted.
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    // Flush one unthrottled macrotask so microtask-batched framework reactions
+    // are counted without hitting Chrome's 1000ms background timer clamp.
+    await new Promise<void>((resolve) => {
+      if (typeof MessageChannel === 'function') {
+        const channel = new MessageChannel();
+        channel.port1.onmessage = () => {
+          channel.port1.close();
+          channel.port2.close();
+          resolve();
+        };
+        channel.port2.postMessage(null);
+      } else {
+        setTimeout(resolve, 0);
+      }
+    });
     if (result.ok && result.value && typeof result.value === 'object' && !Array.isArray(result.value)) {
       return withFlushedDialogs({ ok: true, value: { ...(result.value as Record<string, unknown>), dom_mutations: Math.min(mutations, MUTATION_EVIDENCE_CAP) } });
     }
@@ -1075,18 +1545,22 @@ export function installDialogGuards(token: string): boolean {
             }
           }
         };
-        const release = (): void => {
-          flushDialogs();
-          restoreGlobals();
-        };
-        const cleanup = (): void => {
-          restoreGlobals();
-          if (listening) target.document.removeEventListener(token, release);
+        const removeToken = (): void => {
           try {
             if (host[token] === state) delete host[token];
           } catch {
             // A hostile page may prevent token cleanup.
           }
+        };
+        const release = (): void => {
+          flushDialogs();
+          restoreGlobals();
+          removeToken();
+        };
+        const cleanup = (): void => {
+          restoreGlobals();
+          if (listening) target.document.removeEventListener(token, release);
+          removeToken();
         };
         Object.assign(state, { dialogs, cleanup });
         try {
@@ -1140,50 +1614,120 @@ async function collectDialogGuards(token: string): Promise<CapturedDialog[]> {
 /**
  * Installed in the page's MAIN world before a trigger is clicked. The next
  * attempt to open a file picker (HTMLInputElement#click / #showPicker on a
- * file input, or window.showOpenFilePicker) is intercepted instead of opening
- * the native dialog: the input is kept under `token` so the delivery step can
- * set its files. One-shot; `releaseFileChooserGuard` restores everything.
- * Serialized into the page, so it must not close over module scope.
+ * file input, or window.showOpenFilePicker) in the top window or any same-origin
+ * child frame is intercepted instead of opening the native dialog: the input is
+ * kept under `token` so the delivery step can set its files. One-shot;
+ * `deliverFileChooser` restores everything. Serialized into the page, so it
+ * must not close over module scope.
  */
 export function installFileChooserGuard(token: string): boolean {
   const host = window as unknown as Record<string, unknown>;
   if (host[token] !== undefined) return false;
-  const proto = HTMLInputElement.prototype;
-  const originalClick = proto.click;
-  const originalShowPicker = (proto as unknown as { showPicker?: () => void }).showPicker;
-  const pickerHost = window as unknown as { showOpenFilePicker?: (options?: unknown) => Promise<unknown> };
-  const originalOpenPicker = pickerHost.showOpenFilePicker;
-  const state: {
+  type ChooserState = {
     input: HTMLInputElement | null;
     picker: { resolve: (handles: unknown[]) => void; reject: (error: unknown) => void } | null;
+    waiters: Array<(captured: boolean) => void>;
     restore: () => void;
-  } = { input: null, picker: null, restore: () => undefined };
+  };
+  const restorers: Array<() => void> = [];
+  const state: ChooserState = {
+    input: null,
+    picker: null,
+    waiters: [],
+    restore: () => {
+      for (let i = restorers.length - 1; i >= 0; i -= 1) {
+        try {
+          restorers[i]!();
+        } catch {
+          // Continue restoring remaining frames.
+        }
+      }
+      restorers.length = 0;
+      while (state.waiters.length > 0) {
+        try {
+          state.waiters.pop()!(false);
+        } catch {
+          // Ignore settled waiters.
+        }
+      }
+    },
+  };
+  const notifyCaptured = (): void => {
+    while (state.waiters.length > 0) {
+      try {
+        state.waiters.pop()!(true);
+      } catch {
+        // Ignore settled waiters.
+      }
+    }
+  };
   const capture = (input: HTMLInputElement): void => {
-    if (state.input === null && state.picker === null) state.input = input;
+    if (state.input === null && state.picker === null) {
+      state.input = input;
+      notifyCaptured();
+    }
   };
-  const guardedClick = function (this: HTMLInputElement): void {
-    if (this.type === 'file' && state.input === null && state.picker === null) { capture(this); return; }
-    return originalClick.call(this);
+  const visited = new Set<Window>();
+  const patchWindow = (target: Window): void => {
+    if (visited.has(target)) return;
+    visited.add(target);
+    try {
+      const targetWin = target as unknown as {
+        HTMLInputElement?: typeof HTMLInputElement;
+        showOpenFilePicker?: (options?: unknown) => Promise<unknown>;
+        frames?: Window['frames'];
+      };
+      const proto = targetWin.HTMLInputElement?.prototype;
+      if (proto) {
+        const originalClick = proto.click;
+        const originalShowPicker = (proto as unknown as { showPicker?: () => void }).showPicker;
+        const guardedClick = function (this: HTMLInputElement): void {
+          if (this.type === 'file' && state.input === null && state.picker === null) { capture(this); return; }
+          return originalClick.call(this);
+        };
+        proto.click = guardedClick;
+        let guardedShowPicker: ((this: HTMLInputElement) => void) | undefined;
+        if (originalShowPicker) {
+          guardedShowPicker = function (this: HTMLInputElement): void {
+            if (this.type === 'file' && state.input === null && state.picker === null) { capture(this); return; }
+            return originalShowPicker.call(this);
+          };
+          (proto as unknown as { showPicker: () => void }).showPicker = guardedShowPicker;
+        }
+        restorers.push(() => {
+          if (proto.click === guardedClick) proto.click = originalClick;
+          if (originalShowPicker && (proto as unknown as { showPicker?: unknown }).showPicker === guardedShowPicker) {
+            (proto as unknown as { showPicker: () => void }).showPicker = originalShowPicker;
+          }
+        });
+      }
+      const originalOpenPicker = targetWin.showOpenFilePicker;
+      if (originalOpenPicker) {
+        const guardedOpenPicker = function (options?: unknown): Promise<unknown> {
+          if (state.input !== null || state.picker !== null) return originalOpenPicker.call(target, options);
+          return new Promise((resolve, reject) => {
+            state.picker = { resolve: resolve as (h: unknown[]) => void, reject };
+            notifyCaptured();
+          });
+        };
+        targetWin.showOpenFilePicker = guardedOpenPicker;
+        restorers.push(() => {
+          if (targetWin.showOpenFilePicker === guardedOpenPicker) {
+            targetWin.showOpenFilePicker = originalOpenPicker;
+          }
+        });
+      }
+      const frameCount = targetWin.frames?.length ?? 0;
+      for (let index = 0; index < frameCount; index += 1) {
+        patchWindow(targetWin.frames![index] as Window);
+      }
+    } catch {
+      // Cross-origin child windows remain opaque.
+    }
   };
-  proto.click = guardedClick;
-  if (originalShowPicker) {
-    (proto as unknown as { showPicker: () => void }).showPicker = function (this: HTMLInputElement): void {
-      if (this.type === 'file' && state.input === null && state.picker === null) { capture(this); return; }
-      return originalShowPicker.call(this);
-    };
-  }
-  if (originalOpenPicker) {
-    pickerHost.showOpenFilePicker = function (options?: unknown): Promise<unknown> {
-      if (state.input !== null || state.picker !== null) return originalOpenPicker.call(window, options);
-      return new Promise((resolve, reject) => { state.picker = { resolve: resolve as (h: unknown[]) => void, reject }; });
-    };
-  }
-  state.restore = (): void => {
-    if (proto.click === guardedClick) proto.click = originalClick;
-    if (originalShowPicker) (proto as unknown as { showPicker: () => void }).showPicker = originalShowPicker;
-    if (originalOpenPicker) pickerHost.showOpenFilePicker = originalOpenPicker;
-  };
-  host[token] = state;
+  patchWindow(window);
+  if (restorers.length === 0) return false;
+  Object.defineProperty(host, token, { value: state, configurable: true, writable: true });
   return true;
 }
 
@@ -1191,6 +1735,32 @@ export function installFileChooserGuard(token: string): boolean {
 export function fileChooserCaptured(token: string): boolean {
   const state = (window as unknown as Record<string, { input: unknown; picker: unknown } | undefined>)[token];
   return !!state && (state.input !== null || state.picker !== null);
+}
+
+/** MAIN world: wait in-page for a chooser capture without IPC polling. */
+export function waitForFileChooser(token: string, timeoutMs: number): Promise<boolean> {
+  const state = (window as unknown as Record<string, {
+    input: unknown;
+    picker: unknown;
+    waiters?: Array<(captured: boolean) => void>;
+  } | undefined>)[token];
+  if (!state) return Promise.resolve(false);
+  if (state.input !== null || state.picker !== null) return Promise.resolve(true);
+  if (!Array.isArray(state.waiters)) return Promise.resolve(false);
+  const waiters = state.waiters;
+  return new Promise<boolean>((resolve) => {
+    let settled = false;
+    const finish = (captured: boolean): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      const idx = waiters.indexOf(finish);
+      if (idx !== -1) waiters.splice(idx, 1);
+      resolve(captured);
+    };
+    const timer = setTimeout(() => finish(false), Math.max(1, timeoutMs));
+    waiters.push(finish);
+  });
 }
 
 /**
@@ -1211,17 +1781,22 @@ export function deliverFileChooser(token: string, files: AutomationUploadFile[] 
       if (state.picker) state.picker.reject(new DOMException('The user aborted a request.', 'AbortError'));
       return { ok: true, count: 0 };
     }
+    const targetView = (state.input?.ownerDocument?.defaultView ?? window) as Window & typeof globalThis;
+    const FileCtor = targetView.File ?? File;
+    const DataTransferCtor = targetView.DataTransfer ?? DataTransfer;
+    const EventCtor = targetView.Event ?? Event;
     const made = files.map((file) => {
       const binary = atob(file.contentBase64);
-      const bytes = Uint8Array.from(binary, (character) => character.charCodeAt(0));
-      return new File([bytes], file.filename, { type: file.mimeType });
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+      return new FileCtor([bytes], file.filename, { type: file.mimeType });
     });
     if (state.input) {
-      const transfer = new DataTransfer();
+      const transfer = new DataTransferCtor();
       for (const file of made) transfer.items.add(file);
       state.input.files = transfer.files;
-      state.input.dispatchEvent(new Event('input', { bubbles: true }));
-      state.input.dispatchEvent(new Event('change', { bubbles: true }));
+      state.input.dispatchEvent(new EventCtor('input', { bubbles: true }));
+      state.input.dispatchEvent(new EventCtor('change', { bubbles: true }));
       return { ok: true, count: made.length };
     }
     if (state.picker) {
@@ -1269,10 +1844,20 @@ export async function runChooserUpload(
     await runInIsolatedWorld(tabId, { kind: 'click', ref: triggerRef });
     const deadline = Date.now() + timeoutMs;
     let captured = false;
-    while (Date.now() < deadline) {
-      const [probe] = await chrome.scripting.executeScript({ target: { tabId }, world: 'MAIN', func: fileChooserCaptured, args: [token] });
-      if (probe?.result === true) { captured = true; break; }
-      await new Promise((resolve) => setTimeout(resolve, 100));
+    const [waited] = await chrome.scripting.executeScript({
+      target: { tabId },
+      world: 'MAIN',
+      func: waitForFileChooser,
+      args: [token, Math.max(1, timeoutMs)],
+    });
+    if (typeof waited?.result === 'boolean') {
+      captured = waited.result;
+    } else {
+      while (Date.now() < deadline) {
+        const [probe] = await chrome.scripting.executeScript({ target: { tabId }, world: 'MAIN', func: fileChooserCaptured, args: [token] });
+        if (probe?.result === true) { captured = true; break; }
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
     }
     if (!captured) throw new AutomationError('chooser_not_opened', 'Clicking the element did not open a file chooser in time.');
     const [result] = await chrome.scripting.executeScript({ target: { tabId }, world: 'MAIN', func: deliverFileChooser, args: [token, files] });

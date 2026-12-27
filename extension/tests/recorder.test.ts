@@ -60,3 +60,18 @@ it('track end releases capture and retention expires without another capture', a
   expect((await b.call('status')).bytes).toBe(0);
   expect(b.track.stop).toHaveBeenCalled();
 });
+
+it('encodes large multi-slice chunks accurately without byte-by-byte concatenation', async () => {
+  const b = await setup();
+  await b.call('start', { max_bytes: 1024 * 1024 });
+  const payload = new Uint8Array(80 * 1024);
+  for (let i = 0; i < payload.length; i += 1) payload[i] = i & 0xff;
+  b.instance().ondataavailable({ data: new Blob([payload]) });
+  await b.call('stop');
+  const chunk = await b.call('chunk', { index: 0 });
+  const decoded = Uint8Array.from(atob(chunk.data), (c) => c.charCodeAt(0));
+  expect(decoded.length).toBe(payload.length);
+  expect(decoded[0]).toBe(0);
+  expect(decoded[0x8000]).toBe(0);
+  expect(decoded[payload.length - 1]).toBe((payload.length - 1) & 0xff);
+});

@@ -96,4 +96,37 @@ describe('independent agent sessions', () => {
     expect((await a.requireState()).paused).toBe(true);
     expect((await (await new SessionRegistry().get('a')).requireState()).paused).toBe(true);
   });
+
+  it('prunes dead windows in load() before enforcing MAX_BROWSER_SESSIONS and evicts windows on handleWindowRemoved', async () => {
+    const release = vi.fn(async () => undefined);
+    const registry = new SessionRegistry(release);
+    const sessions = await Promise.all(Array.from({ length: MAX_BROWSER_SESSIONS }, (_, index) => registry.start(`dead-${index}`)));
+    for (const s of sessions) fixture.windows.delete(s.agentWindowId!);
+
+    const freshRegistry = new SessionRegistry(release);
+    const started = await freshRegistry.start('recovered');
+    expect(started.started).toBe(true);
+    expect((await freshRegistry.list()).map((s) => s.sessionKey)).toEqual(['recovered']);
+
+    await freshRegistry.handleWindowRemoved(started.agentWindowId!);
+    expect(await freshRegistry.list()).toEqual([]);
+    expect(release).toHaveBeenCalledWith(started.selectedTabId);
+  });
+
+  it('serializes handleWindowRemoved with start() so a recreated session is never evicted', async () => {
+    let releaseResolve!: () => void;
+    const release = vi.fn(() => new Promise<void>((resolve) => { releaseResolve = resolve; }));
+    const registry = new SessionRegistry(release);
+    const first = await registry.start('agent-x');
+    fixture.windows.delete(first.agentWindowId!);
+
+    const removePromise = registry.handleWindowRemoved(first.agentWindowId!);
+    await vi.waitFor(() => expect(release).toHaveBeenCalledTimes(1));
+    const restartPromise = registry.start('agent-x');
+    releaseResolve();
+    await removePromise;
+    const second = await restartPromise;
+    expect(second.started).toBe(true);
+    expect((await registry.list()).map((s) => s.sessionId)).toEqual([second.sessionId]);
+  });
 });

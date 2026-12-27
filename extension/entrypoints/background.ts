@@ -1,9 +1,11 @@
 import { DebuggerBridge, trustedDebuggerPopup } from '../src/debugger_bridge';
 import { queryDom, validateDomQuery } from '../src/dom_query';
-import { recordCommand, recordingPopup, recordingCleanup } from '../src/recording_bridge';
+import { handleRecordingAlarm, recordCommand, recordingPopup, recordingCleanup } from '../src/recording_bridge';
 import {
   COMMANDS,
   EXTENSION_ID,
+  MAX_NATIVE_FRAME_BYTES,
+  MAX_UPLOAD_BYTES,
   NATIVE_HOST_NAME,
   type Command,
   type MeetingDetection,
@@ -21,13 +23,14 @@ import {
   parseNativeRequest,
   responseError,
   responseOk,
+  serializedFrameBytes,
 } from '../src/protocol';
 import { AutomationError, runChooserUpload, runInIsolatedWorld, runPageEvaluation, runWaitFor, type AutomationAction, type SnapshotNode } from '../src/automation';
 import { ObserveDeltaStore, computeObserveDelta } from '../src/observe_delta';
 import { WaitError, parseWaitTarget } from '../src/wait';
 import { getPermissionState, isNavigableUrl, normalizeSiteAccess } from '../src/permissions';
-import { MeetingDeduper, PendingMeetingQueue } from '../src/meeting';
-import { SessionError, normalizeMobileWindow, type MobileWindowRequest } from '../src/session';
+import { MeetingDeduper, PendingMeetingQueue, parseMeetingUrl } from '../src/meeting';
+import { SessionError, normalizeMobileWindow, type MobileWindowRequest, type SessionState } from '../src/session';
 import { SessionRegistry, normalizeSessionKey } from '../src/session_registry';
 import { captureScreenshot, requireActiveScreenshotTarget, runWithVisibleOwnedWindowBestEffort, ScreenshotError } from '../src/screenshot';
 
@@ -215,7 +218,7 @@ export class UploadAssembler {
     state.chunks += 1;
     state.expiresAt = Date.now() + this.uploadTtlMs;
     this.schedulePrune();
-    if (state.bytes > 8 * 1024 * 1024) {
+    if (state.bytes > MAX_UPLOAD_BYTES) {
       this.deleteUpload(uploadId);
       this.schedulePrune();
       throw new DispatchError('upload_too_large', 'Upload file set exceeds the 8 MiB limit.');
@@ -291,7 +294,11 @@ export class UploadAssembler {
 }
 function decodeBase64(value: string): Uint8Array {
   const binary = atob(value);
-  return Uint8Array.from(binary, (character) => character.charCodeAt(0));
+  const bytes = new Uint8Array(binary.length);
+  for (let index = 0; index < binary.length; index += 1) {
+    bytes[index] = binary.charCodeAt(index);
+  }
+  return bytes;
 }
 
 function encodeBase64(bytes: Uint8Array): string {
@@ -306,19 +313,104 @@ function encodeBase64(bytes: Uint8Array): string {
 // page-world script call when a capture was actually installed; lease expiry
 // or navigation may leave a stale entry, which costs one harmless no-op
 // cleanup call and is then removed.
+const CONSOLE_CAPTURE_KEYS_STORAGE_KEY = 'overseer.console.captureKeys.v1';
+const NETWORK_CAPTURE_KEYS_STORAGE_KEY = 'overseer.network.captureKeys.v1';
 const consoleCaptureTabs = new Set<number>();
 const networkCaptureTabs = new Set<number>();
+const consoleCaptureKeys = new Map<number, string>();
+const networkCaptureKeys = new Map<number, string>();
+let captureKeysRestored = false;
+let captureKeysRestorePromise: Promise<void> | undefined;
+let captureKeysPersistChain: Promise<void> = Promise.resolve();
+
+function loadCaptureKeyMap(raw: unknown, prefix: string, keys: Map<number, string>, tabs: Set<number>): void {
+  if (!raw || typeof raw !== 'object') return;
+  for (const [rawTabId, key] of Object.entries(raw as Record<string, unknown>)) {
+    const tabId = Number(rawTabId);
+    if (!Number.isInteger(tabId) || tabId < 0) continue;
+    if (typeof key !== 'string' || !key.startsWith(`${prefix}:`)) continue;
+    if (!keys.has(tabId)) keys.set(tabId, key);
+    tabs.add(tabId);
+  }
+}
+
+async function restoreCaptureKeys(): Promise<void> {
+  if (captureKeysRestored) return;
+  const sessionStorage = chrome.storage?.session;
+  if (!sessionStorage) {
+    captureKeysRestored = true;
+    return;
+  }
+  captureKeysRestorePromise ??= (async () => {
+    try {
+      const stored = await sessionStorage.get([CONSOLE_CAPTURE_KEYS_STORAGE_KEY, NETWORK_CAPTURE_KEYS_STORAGE_KEY]);
+      loadCaptureKeyMap(stored[CONSOLE_CAPTURE_KEYS_STORAGE_KEY], 'overseer.console', consoleCaptureKeys, consoleCaptureTabs);
+      loadCaptureKeyMap(stored[NETWORK_CAPTURE_KEYS_STORAGE_KEY], 'overseer.network', networkCaptureKeys, networkCaptureTabs);
+    } catch {
+      // Session storage restore is best-effort.
+    } finally {
+      captureKeysRestored = true;
+    }
+  })();
+  await captureKeysRestorePromise;
+}
+
+function serializeCaptureKeys(keys: Map<number, string>): Record<string, string> {
+  return Object.fromEntries([...keys.entries()].map(([tabId, key]) => [String(tabId), key]));
+}
+
+function persistCaptureKeys(): Promise<void> {
+  const sessionStorage = chrome.storage?.session;
+  if (!sessionStorage) return Promise.resolve();
+  const write = async (): Promise<void> => {
+    try {
+      const consoleObj = serializeCaptureKeys(consoleCaptureKeys);
+      const networkObj = serializeCaptureKeys(networkCaptureKeys);
+      const updates: Record<string, Record<string, string>> = {};
+      const removals: string[] = [];
+      if (Object.keys(consoleObj).length > 0) updates[CONSOLE_CAPTURE_KEYS_STORAGE_KEY] = consoleObj;
+      else removals.push(CONSOLE_CAPTURE_KEYS_STORAGE_KEY);
+      if (Object.keys(networkObj).length > 0) updates[NETWORK_CAPTURE_KEYS_STORAGE_KEY] = networkObj;
+      else removals.push(NETWORK_CAPTURE_KEYS_STORAGE_KEY);
+      if (Object.keys(updates).length > 0) await sessionStorage.set(updates);
+      for (const key of removals) await sessionStorage.remove(key);
+    } catch {
+      // Session storage persistence is best-effort.
+    }
+  };
+  const next = captureKeysPersistChain.then(write, write);
+  captureKeysPersistChain = next.then(() => undefined, () => undefined);
+  return next;
+}
+
+function getOrCreateCaptureKey(store: Map<number, string>, tabId: number, prefix: string): { key: string; created: boolean } {
+  const existing = store.get(tabId);
+  if (existing) return { key: existing, created: false };
+  const key = `${prefix}:${crypto.randomUUID()}`;
+  store.set(tabId, key);
+  return { key, created: true };
+}
+
 const sessionRegistry = new SessionRegistry(async (tabId) => {
   await debuggerBridge.revoke(tabId);
   uploads.dropTab(tabId);
   observeDeltas.drop(tabId);
-  const hadConsole = consoleCaptureTabs.delete(tabId);
-  const hadNetwork = networkCaptureTabs.delete(tabId);
-  if (!hadConsole && !hadNetwork) return;
+  await restoreCaptureKeys();
+  const hadConsole = consoleCaptureTabs.delete(tabId) || consoleCaptureKeys.has(tabId);
+  const hadNetwork = networkCaptureTabs.delete(tabId) || networkCaptureKeys.has(tabId);
+  if (!hadConsole && !hadNetwork) {
+    return;
+  }
   try {
     if (hadConsole) await restorePageConsole(tabId);
   } finally {
-    if (hadNetwork) await restorePageNetwork(tabId);
+    try {
+      if (hadNetwork) await restorePageNetwork(tabId);
+    } finally {
+      const deletedConsole = consoleCaptureKeys.delete(tabId);
+      const deletedNetwork = networkCaptureKeys.delete(tabId);
+      if (deletedConsole || deletedNetwork) await persistCaptureKeys();
+    }
   }
 });
 // Disabled until the operator approves Chrome's required installation permission.
@@ -420,7 +512,7 @@ const COMMAND_PARAM_KEYS: Record<Command | 'debugger.input' | 'debugger.network'
   'capture.stop': [],
 };
 
-export function assertKnownCommandParams(command: Command, params: Record<string, unknown>): void {
+export function assertKnownCommandParams(command: Command | 'debugger.input' | 'debugger.network' | 'debugger.status', params: Record<string, unknown>): void {
   const allowed = COMMAND_PARAM_KEYS[command];
   if (Object.keys(params).some((key) => !allowed.includes(key))) {
     throw new DispatchError('invalid_params', 'The request contains unsupported parameters for this command.');
@@ -432,23 +524,19 @@ export function connectionEnabledFromStored(stored: unknown): boolean {
 }
 
 async function restoreBackgroundState(): Promise<void> {
-  try {
-    const stored = (await browser.storage.local.get([CONNECTION_STORAGE_KEY]))[CONNECTION_STORAGE_KEY];
-    nativeEnabled = connectionEnabledFromStored(stored);
-  } catch {
-    nativeEnabled = false;
-  }
-  try {
-    const stored = (await browser.storage.session.get([TAKEOVER_STORAGE_KEY]))[TAKEOVER_STORAGE_KEY];
-    takeoverRequested = stored === true;
-  } catch {
-    takeoverRequested = false;
-  }
-  try {
-    await normalizeSiteAccess();
-  } catch {
-    // Keep the secure default and retry normalization on the next startup.
-  }
+  const [localResult, sessionResult] = await Promise.all([
+    browser.storage.local.get([CONNECTION_STORAGE_KEY, CAPABILITY_STORAGE_KEY]).then(
+      (values) => ({ ok: true as const, values }),
+      () => ({ ok: false as const, values: {} as Record<string, unknown> }),
+    ),
+    browser.storage.session.get([TAKEOVER_STORAGE_KEY]).then(
+      (values) => ({ ok: true as const, values }),
+      () => ({ ok: false as const, values: {} as Record<string, unknown> }),
+    ),
+  ]);
+  nativeEnabled = localResult.ok ? connectionEnabledFromStored(localResult.values[CONNECTION_STORAGE_KEY]) : false;
+  evaluateEnabled = localResult.ok && localResult.values[CAPABILITY_STORAGE_KEY] === true;
+  takeoverRequested = sessionResult.ok && sessionResult.values[TAKEOVER_STORAGE_KEY] === true;
 }
 
 function configureReconnectAlarm(enabled: boolean): void {
@@ -472,6 +560,8 @@ function startBackground(): void {
         void backgroundStateReady.then(() => {
           if (nativeEnabled && !connected) connectNative();
         });
+      } else {
+        void handleRecordingAlarm(alarm.name).catch(() => {});
       }
     });
   }
@@ -489,6 +579,9 @@ function startBackground(): void {
     ].map((key) => legacyPrefix + key)).catch(() => {
       console.error('Could not remove obsolete local privacy data.');
     });
+    void normalizeSiteAccess().catch(() => {
+      // Keep the secure default if normalization cannot complete during install/update.
+    });
     void backgroundStateReady.then(() => {
       configureReconnectAlarm(nativeEnabled);
       if (nativeEnabled && !connected) connectNative();
@@ -498,24 +591,35 @@ function startBackground(): void {
     configureReconnectAlarm(nativeEnabled);
     if (nativeEnabled) connectNative();
   });
-  void loadCapability();
   // Observation deltas are per document: a navigation or tab removal
   // invalidates the stored baseline without retaining any page data.
-  debuggerBridge.listen();
+  if (chrome.runtime.getManifest?.()?.permissions?.includes('debugger')) {
+    debuggerBridge.listen();
+  }
   chrome.tabs.onUpdated.addListener((updatedTabId, changeInfo) => {
     if (changeInfo.url !== undefined || changeInfo.status === 'loading') observeDeltas.drop(updatedTabId);
   });
   chrome.tabs.onRemoved.addListener((removedTabId) => {
     observeDeltas.drop(removedTabId);
+    uploads.dropTab(removedTabId);
     void recordingCleanup(removedTabId).catch(() => {});
-    consoleCaptureTabs.delete(removedTabId);
-    networkCaptureTabs.delete(removedTabId);
+    void (async () => {
+      await restoreCaptureKeys();
+      consoleCaptureTabs.delete(removedTabId);
+      networkCaptureTabs.delete(removedTabId);
+      const deletedConsole = consoleCaptureKeys.delete(removedTabId);
+      const deletedNetwork = networkCaptureKeys.delete(removedTabId);
+      if (deletedConsole || deletedNetwork) await persistCaptureKeys();
+    })();
+  });
+  chrome.windows?.onRemoved?.addListener((removedWindowId) => {
+    void sessionRegistry.handleWindowRemoved(removedWindowId).catch(() => {});
   });
   chrome.runtime.onMessage.addListener((message: unknown, _sender, sendResponse) => {
     if (!message || typeof message !== 'object') return false;
     const value = message as Record<string, unknown>;
     if (typeof value.kind === 'string' && value.kind.startsWith('debugger_')) {
-      if (!trustedDebuggerPopup(_sender)) return false;
+      if (!isTrustedPopupSender(_sender) || !trustedDebuggerPopup(_sender)) return false;
       void (async () => {
         if (value.kind === 'debugger_remove') { await debuggerBridge.revokeAll(); return { ok: true }; }
         const session = normalizeSessionKey(value.session_key);
@@ -533,7 +637,7 @@ function startBackground(): void {
       return true;
     }
     if (typeof value.kind === 'string' && ['record_pending', 'record_approve', 'record_deny'].includes(value.kind)) {
-      if (_sender.id !== chrome.runtime.id || _sender.url !== chrome.runtime.getURL('popup.html')) return false;
+      if (!isTrustedPopupSender(_sender)) return false;
       void recordingPopup(value, async p => {
         const owner = await sessionRegistry.get(p.session);
         const [active] = await chrome.tabs.query({active: true, lastFocusedWindow: true});
@@ -542,6 +646,7 @@ function startBackground(): void {
       return true;
     }
     if (value.kind === 'meeting_detected_local') {
+      if (!isTrustedMeetingSender(_sender)) return false;
       const candidate = value.payload;
       const payload = candidate && typeof candidate === 'object'
         ? {
@@ -568,6 +673,7 @@ function startBackground(): void {
       }
       return true;
     }
+    if (!isTrustedPopupSender(_sender)) return false;
     if (value.kind === 'set_connection' && typeof value.enabled === 'boolean') {
       void setConnectionEnabled(value.enabled)
         .then(() => sendResponse({ enabled: nativeEnabled, native_enabled: nativeEnabled, connected, native_error: lastNativeError }))
@@ -600,12 +706,39 @@ function startBackground(): void {
       return true;
     }
     if (value.kind === 'set_capability' && value.capability === 'evaluate' && typeof value.enabled === 'boolean') {
-      evaluateEnabled = value.enabled;
-      void browser.storage.local.set({ [CAPABILITY_STORAGE_KEY]: evaluateEnabled }).then(() => sendResponse({ enabled: evaluateEnabled }));
+      const nextEnabled = value.enabled;
+      void backgroundStateReady
+        .then(async () => {
+          evaluateEnabled = nextEnabled;
+          await browser.storage.local.set({ [CAPABILITY_STORAGE_KEY]: evaluateEnabled });
+          sendResponse({ enabled: evaluateEnabled });
+        })
+        .catch(() => sendResponse({ enabled: evaluateEnabled }));
       return true;
     }
     return false;
   });
+}
+
+function isTrustedPopupSender(sender: chrome.runtime.MessageSender): boolean {
+  return typeof chrome.runtime.id === 'string' &&
+    chrome.runtime.id.length > 0 &&
+    sender.id === chrome.runtime.id &&
+    !sender.tab &&
+    sender.url === chrome.runtime.getURL('popup.html');
+}
+
+function isTrustedMeetingSender(sender: chrome.runtime.MessageSender): boolean {
+  return typeof chrome.runtime.id === 'string' &&
+    chrome.runtime.id.length > 0 &&
+    sender.id === chrome.runtime.id &&
+    (sender.frameId === undefined || sender.frameId === 0) &&
+    typeof sender.tab?.url === 'string' &&
+    parseMeetingUrl(sender.tab.url) !== null;
+}
+
+function cancelAllInflight(): void {
+  for (const req of inflight.values()) markCancelled(req);
 }
 
 function persistMeetingState(): Promise<void> {
@@ -640,6 +773,7 @@ async function setConnectionEnabled(enabled: boolean): Promise<void> {
     if (nativePort) nativePort.disconnect();
     nativePort = null;
     connected = false;
+    cancelAllInflight();
     uploads.clear();
     return;
   }
@@ -647,6 +781,7 @@ async function setConnectionEnabled(enabled: boolean): Promise<void> {
 }
 
 async function setTakeoverRequested(enabled: boolean): Promise<void> {
+  await backgroundStateReady;
   if (enabled) {
     takeoverRequested = true;
     await cleanupSessionCaptures();
@@ -679,6 +814,7 @@ function connectNative(): void {
         connected = true;
         reconnectDelayMs = 250;
         lastNativeError = null;
+        configureReconnectAlarm(false);
         flushPendingMeetings();
         return;
       }
@@ -717,6 +853,7 @@ function connectNative(): void {
       nativePort = null;
       connected = false;
       updateRequestedAtMs = 0;
+      cancelAllInflight();
       uploads.clear();
       void recordingCleanup().catch(() => {});
       observeDeltas.clear();
@@ -766,6 +903,7 @@ function failNativeConnection(
   lastNativeError = error;
   connected = false;
   updateRequestedAtMs = 0;
+  cancelAllInflight();
   uploads.clear();
   void recordingCleanup().catch(() => {});
   observeDeltas.clear();
@@ -788,7 +926,9 @@ export function classifyNativeHandshake(message: unknown):
 
 
 function scheduleReconnect(): void {
-  if (!nativeEnabled || reconnectTimer !== undefined) return;
+  if (!nativeEnabled) return;
+  if (!connected) configureReconnectAlarm(true);
+  if (reconnectTimer !== undefined) return;
   reconnectTimer = setTimeout(() => {
     reconnectTimer = undefined;
     connectNative();
@@ -862,9 +1002,9 @@ export async function handleRequest(request: NativeRequest): Promise<void> {
   try {
     const result = await dispatchWithinDeadline(request, state);
     if (!state.cancelled) sendNative(responseOk(request.request_id, result));
-    else sendNative(responseError(request.request_id, { code: 'cancelled', message: 'Request was cancelled.' }));
+    else if (connected && nativePort) sendNative(responseError(request.request_id, { code: 'cancelled', message: 'Request was cancelled.' }));
   } catch (error) {
-    sendNative(responseError(request.request_id, normalizeError(error)));
+    if (connected && nativePort) sendNative(responseError(request.request_id, normalizeError(error)));
   } finally {
     inflight.delete(request.request_id);
   }
@@ -875,12 +1015,14 @@ export async function dispatch(request: NativeRequest, state: InflightRequest): 
 }
 
 async function dispatchCommand(request: NativeRequest, state: InflightRequest): Promise<unknown> {
+  await backgroundStateReady;
   if (state.deadlineAt === undefined) state.deadlineAt = Date.now() + COMMAND_TIMEOUT_MS;
   if (['debugger.input', 'debugger.network', 'debugger.status'].includes(request.command)) {
     const session = normalizeSessionKey(request.session_key);
     if (state.sessionKey !== undefined && state.sessionKey !== session) throw new DispatchError('session_context_mismatch', 'Session mismatch.');
     state.sessionKey = session;
     const params = request.params ?? {};
+    assertKnownCommandParams(request.command as 'debugger.input' | 'debugger.network' | 'debugger.status', params);
     const tabId = await ownedTab(params, state);
     const owner = await sessionRegistry.get(session);
     const guard = () => { assertNotCancelled(state); if (takeoverRequested) throw new Error('Operator takeover active.'); };
@@ -967,13 +1109,13 @@ async function dispatchCommand(request: NativeRequest, state: InflightRequest): 
     const sessionState = await sessions.requireState();
     const inUserWindow = windowTarget === 'user' || (windowTarget === undefined && sessionState.userWindow === true);
     if (inUserWindow) {
-      return createUserWindowTab(sessions, url, params, focus === true);
+      return createUserWindowTab(sessions, url, params, focus === true, state);
     }
     if (url === undefined) return sessions.createTab(undefined, { focus: focus === true });
     if (!isNavigableUrl(url)) throw new DispatchError('invalid_url', 'Only http and https navigation is allowed.');
     const tab = await sessions.createTab(undefined, { focus: focus === true });
     if (tab.id === undefined) throw new DispatchError('tab_required', 'Chrome did not return the new tab id.');
-    const navigation = await prepareNavigationWait(tab.id, params);
+    const navigation = await prepareNavigationWait(tab.id, params, state);
     try {
       await browser.tabs.update(tab.id, { url });
       return await navigation.promise;
@@ -1012,13 +1154,13 @@ async function dispatchCommand(request: NativeRequest, state: InflightRequest): 
         }
       }
       if (reusableUserTabId === undefined) {
-        return createUserWindowTab(sessions, url, params, focus === true);
+        return createUserWindowTab(sessions, url, params, focus === true, state);
       }
       await assertUserWindowAccess(url);
       return enqueueTabMutation(reusableUserTabId, async () => {
         assertNotCancelled(state);
         await sessions.cleanupTab(reusableUserTabId!);
-        const navigation = await prepareNavigationWait(reusableUserTabId!, params);
+        const navigation = await prepareNavigationWait(reusableUserTabId!, params, state);
         try {
           if (focus === true) await sessions.focusTab(reusableUserTabId!);
           await browser.tabs.update(reusableUserTabId!, { url });
@@ -1036,7 +1178,7 @@ async function dispatchCommand(request: NativeRequest, state: InflightRequest): 
     return enqueueTabMutation(tabId, async () => {
       assertNotCancelled(state);
       await sessions.cleanupTab(tabId);
-      const navigation = await prepareNavigationWait(tabId, params);
+      const navigation = await prepareNavigationWait(tabId, params, state);
       try {
         if (focus === true) await sessions.focusTab(tabId);
         await browser.tabs.update(tabId, { url });
@@ -1048,11 +1190,11 @@ async function dispatchCommand(request: NativeRequest, state: InflightRequest): 
     });
   }
   if (command === 'back' || command === 'forward' || command === 'reload') {
-    const tabId = await targetTab(params, state);
+    const { tabId } = await targetTab(params, state);
     return enqueueTabMutation(tabId, async () => {
       assertNotCancelled(state);
       await sessions.cleanupTab(tabId);
-      const navigation = await prepareNavigationWait(tabId, params);
+      const navigation = await prepareNavigationWait(tabId, params, state);
       try {
         if (command === 'reload') {
           await browser.tabs.reload(tabId);
@@ -1070,16 +1212,16 @@ async function dispatchCommand(request: NativeRequest, state: InflightRequest): 
   if (command === 'snapshot' || command === 'observe') {
     if (params.changes !== undefined && params.changes !== true) throw new DispatchError('invalid_params', 'changes must be true when supplied.');
     if (command === 'observe' && params.changes === true) {
-      const tabId = await targetTab(params, state);
-      const nodes = await runAction(params, { kind: 'observe', maxNodes: optionalInteger(params, 'max_nodes') }, state) as SnapshotNode[];
-      const { delta, next } = computeObserveDelta(observeDeltas.read(tabId), nodes);
-      observeDeltas.write(tabId, next);
+      const resolved = await targetTab(params, state);
+      const nodes = await runAction(params, { kind: 'observe', maxNodes: optionalInteger(params, 'max_nodes') }, state, resolved) as SnapshotNode[];
+      const { delta, next } = computeObserveDelta(observeDeltas.read(resolved.tabId), nodes);
+      observeDeltas.write(resolved.tabId, next);
       return delta;
     }
     return runAction(params, { kind: command, maxNodes: optionalInteger(params, 'max_nodes') }, state);
   }
   if (command === 'wait.for') {
-    const tabId = await targetTab(params, state);
+    const { tabId } = await targetTab(params, state);
     const target = parseWaitTarget(params);
     assertNotCancelled(state);
     const remainingMs = state.deadlineAt === undefined ? target.timeoutMs : state.deadlineAt - Date.now();
@@ -1098,15 +1240,15 @@ async function dispatchCommand(request: NativeRequest, state: InflightRequest): 
   if (command === 'select') return runAction(params, { kind: 'select', ref: readString(params, 'ref', 128), value: readString(params, 'value', 2_000) }, state);
   if (command === 'press') return runAction(params, { kind: 'press', ref: optionalString(params, 'ref'), key: readString(params, 'key', 64), code: optionalString(params, 'code') }, state);
   if (command === 'scroll') {
-    const tabId = await targetTab(params, state);
-    return withVisibleOwnedWindowIfNeeded(tabId, state, () => runAction(params, { kind: 'scroll', ref: optionalString(params, 'ref'), x: optionalInteger(params, 'x'), y: optionalInteger(params, 'y') }, state));
+    const resolved = await targetTab(params, state);
+    return withVisibleOwnedWindowIfNeeded(resolved, state, () => runAction(params, { kind: 'scroll', ref: optionalString(params, 'ref'), x: optionalInteger(params, 'x'), y: optionalInteger(params, 'y') }, state, resolved));
   }
   if (command === 'dom.query') {
     if (request.session_key === undefined) throw new DispatchError('invalid_params', 'dom.query requires an explicit session_key.');
     let query;
     try { query = validateDomQuery(params.query); }
     catch { throw new DispatchError('invalid_params', 'Invalid bounded DOM query data.'); }
-    const tabId = await targetTab(params, state);
+    const { tabId } = await targetTab(params, state);
     assertNotCancelled(state);
     const results = await browser.scripting.executeScript({target: {tabId, frameIds: [0]}, world: 'ISOLATED', func: queryDom, args: [query]});
     assertNotCancelled(state);
@@ -1114,34 +1256,29 @@ async function dispatchCommand(request: NativeRequest, state: InflightRequest): 
     return results[0].result;
   }
   if (command === 'evaluate') {
-    const tabId = await targetTab(params, state);
-    if (!evaluateEnabled && !(await isOwnedAgentWindowTab(tabId, state))) throw new DispatchError('capability_required', 'Evaluate is disabled. Grant this site or enable unlimited access in the popup.', 'Open the popup and choose the intended access scope.');
-    return withVisibleOwnedWindowIfNeeded(tabId, state, () => enqueueTabMutation(tabId, () => {
+    const resolved = await targetTab(params, state);
+    const isOwnedAgentTab = resolved.sessionState.agentWindowId !== null && resolved.tab.windowId === resolved.sessionState.agentWindowId;
+    if (!evaluateEnabled && !isOwnedAgentTab) throw new DispatchError('capability_required', 'Evaluate is disabled. Grant this site or enable unlimited access in the popup.', 'Open the popup and choose the intended access scope.');
+    return withVisibleOwnedWindowIfNeeded(resolved, state, () => enqueueTabMutation(resolved.tabId, () => {
       assertNotCancelled(state);
-      return runPageEvaluation(tabId, readString(params, 'source', 32_000));
+      return runPageEvaluation(resolved.tabId, readString(params, 'source', 32_000));
     }));
   }
   if (command === 'network.start' || command === 'network.stop') {
-    const tabId = await targetTab(params, state);
-    const result = await runNetworkCommand(tabId, command);
-    if (command === 'network.start') networkCaptureTabs.add(tabId);
-    else networkCaptureTabs.delete(tabId);
-    return result;
+    const { tabId } = await targetTab(params, state);
+    return runNetworkCommand(tabId, command);
   }
   if (command === 'console.start' || command === 'console.read' || command === 'console.stop') {
-    const tabId = await targetTab(params, state);
-    const result = await runConsoleCommand(tabId, command, params.clear === true);
-    if (command === 'console.start') consoleCaptureTabs.add(tabId);
-    if (command === 'console.stop') consoleCaptureTabs.delete(tabId);
-    return result;
+    const { tabId } = await targetTab(params, state);
+    return runConsoleCommand(tabId, command, params.clear === true);
   }
   if (command === 'network.read') {
-    const tabId = await targetTab(params, state);
+    const { tabId } = await targetTab(params, state);
     return readNetworkMetadata(tabId, optionalInteger(params, 'limit') ?? 100);
   }
   if (command === 'screenshot.visible' || command === 'screenshot.element') {
-    const tabId = await targetTab(params, state);
-    const tab = await browser.tabs.get(tabId);
+    const resolved = await targetTab(params, state);
+    const { tabId, tab, sessionState } = resolved;
     if (tab.windowId === undefined) throw new DispatchError('window_required', 'Target tab is not attached to a window.');
     const requestedFormat = params.format === undefined ? 'jpeg' : readString(params, 'format', 16);
     if (requestedFormat !== 'jpeg' && requestedFormat !== 'png') {
@@ -1152,8 +1289,7 @@ async function dispatchCommand(request: NativeRequest, state: InflightRequest): 
       // targets before touching the page. captureScreenshot re-checks anyway.
       await requireActiveScreenshotTarget(tabId, tab.windowId);
     }
-    const rect = command === 'screenshot.element' ? (await runAction(params, { kind: 'element_rect', ref: readString(params, 'ref', 128) }, state) as { left: number; top: number; width: number; height: number }) : undefined;
-    const sessionState = await sessions.requireState();
+    const rect = command === 'screenshot.element' ? (await runAction(params, { kind: 'element_rect', ref: readString(params, 'ref', 128) }, state, resolved) as { left: number; top: number; width: number; height: number }) : undefined;
     const ownedWindow = sessionState.agentWindowId !== null && tab.windowId === sessionState.agentWindowId;
     return captureScreenshot(tabId, tab.windowId, rect, requestedFormat, () => assertNotCancelled(state), { ownedWindow });
   }
@@ -1210,9 +1346,9 @@ function isPausedCommand(command: Command): boolean {
 async function ownedTab(params: Record<string, unknown>, state: InflightRequest): Promise<number> {
   const sessions = await sessionRegistry.get(state.sessionKey);
   const requested = optionalTabId(params);
-  const tabId = requested ?? (await sessions.getSelectedTabId());
-  if (!(await sessions.ownsTab(tabId))) throw new DispatchError('tab_not_owned', 'Target tab is not owned or borrowed by the active session.');
-  return tabId;
+  if (requested === undefined) return sessions.getSelectedTabId();
+  if (!(await sessions.ownsTab(requested))) throw new DispatchError('tab_not_owned', 'Target tab is not owned or borrowed by the active session.');
+  return requested;
 }
 
 export async function borrowExistingTab(tabId: number, sessionKey?: string): Promise<chrome.tabs.Tab> {
@@ -1226,11 +1362,10 @@ export async function borrowExistingTab(tabId: number, sessionKey?: string): Pro
   return sessionRegistry.borrow(sessionKey, tabId);
 }
 
-async function isOwnedAgentWindowTab(tabId: number, state: InflightRequest): Promise<boolean> {
-  const sessions = await sessionRegistry.get(state.sessionKey);
-  const tab = await browser.tabs.get(tabId);
-  const agentWindowId = (await sessions.requireState()).agentWindowId;
-  return agentWindowId !== null && tab.windowId !== undefined && tab.windowId === agentWindowId;
+interface ResolvedTargetTab {
+  tabId: number;
+  tab: Browser.tabs.Tab;
+  sessionState: SessionState;
 }
 
 /**
@@ -1238,10 +1373,9 @@ async function isOwnedAgentWindowTab(tabId: number, state: InflightRequest): Pro
  * page work. Other windows, inactive tabs and non-normal windows keep their
  * existing visibility and layout; if uncovering fails, the work still runs.
  */
-async function withVisibleOwnedWindowIfNeeded<T>(tabId: number, state: InflightRequest, work: () => Promise<T>): Promise<T> {
-  const sessions = await sessionRegistry.get(state.sessionKey);
-  const tab = await browser.tabs.get(tabId);
-  const agentWindowId = (await sessions.requireState()).agentWindowId;
+async function withVisibleOwnedWindowIfNeeded<T>(target: ResolvedTargetTab, state: InflightRequest, work: () => Promise<T>): Promise<T> {
+  const { tabId, tab, sessionState } = target;
+  const agentWindowId = sessionState.agentWindowId;
   if (agentWindowId === null || tab.windowId === undefined || tab.windowId !== agentWindowId || tab.active !== true) return work();
   const window = await browser.windows.get(tab.windowId);
   if (window.state !== undefined && window.state !== 'normal') return work();
@@ -1249,29 +1383,47 @@ async function withVisibleOwnedWindowIfNeeded<T>(tabId: number, state: InflightR
   return runWithVisibleOwnedWindowBestEffort(tabId, tab.windowId, () => assertNotCancelled(state), work);
 }
 
-async function targetTab(params: Record<string, unknown>, state: InflightRequest): Promise<number> {
+async function targetTab(params: Record<string, unknown>, state: InflightRequest): Promise<ResolvedTargetTab> {
+  if (params.frame_id !== undefined) throw new DispatchError('unsupported_frame', 'Only the top frame is supported by this extension.', 'Use a top-frame ref or a browser fallback for nested frames.');
   const sessions = await sessionRegistry.get(state.sessionKey);
   const requested = optionalTabId(params);
-  const tabId = requested ?? (await sessions.getSelectedTabId());
-  if (!(await sessions.ownsTab(tabId))) throw new DispatchError('tab_not_owned', 'Target tab is not owned or borrowed by the active session.');
-  const tab = await browser.tabs.get(tabId);
-  if (params.frame_id !== undefined) throw new DispatchError('unsupported_frame', 'Only the top frame is supported by this extension.', 'Use a top-frame ref or a browser fallback for nested frames.');
+  let tabId: number;
+  let tab: Browser.tabs.Tab;
+  let sessionState: SessionState;
+  if (requested === undefined) {
+    const selected = await sessions.getSelectedTab();
+    tabId = selected.tabId;
+    tab = selected.tab;
+    sessionState = selected.state;
+  } else {
+    sessionState = await sessions.requireState();
+    try {
+      tab = await browser.tabs.get(requested);
+    } catch {
+      await sessions.ownsTab(requested);
+      throw new DispatchError('tab_not_owned', 'Target tab is not owned or borrowed by the active session.');
+    }
+    if (!(await sessions.ownsTab(requested, tab))) {
+      throw new DispatchError('tab_not_owned', 'Target tab is not owned or borrowed by the active session.');
+    }
+    tabId = requested;
+  }
   if (!tab.url || !isNavigableUrl(tab.url)) throw new DispatchError('unsupported_page', 'This page cannot receive isolated automation.', 'Navigate to an http or https page.');
   // Tabs inside the session's own agent window (the dedicated isolated browser)
   // are agent-sovereign: no operator site-access grant is required. Only
   // borrowed tabs from the operator's browser pass through the consent gate.
-  const agentWindowId = (await sessions.requireState()).agentWindowId;
+  const agentWindowId = sessionState.agentWindowId;
   if (agentWindowId === null || tab.windowId !== agentWindowId) {
     const permissions = await getPermissionState(tab.url);
     if (!permissions.currentOriginAccess) {
       throw new DispatchError('site_access_required', 'This site has not been granted to OverSeer Browser.', 'Open the popup and grant the current site or enable unlimited access.');
     }
   }
-  return tabId;
+  return { tabId, tab, sessionState };
 }
 
-async function runAction(params: Record<string, unknown>, action: AutomationAction, state: InflightRequest): Promise<unknown> {
-  const tabId = await targetTab(params, state);
+async function runAction(params: Record<string, unknown>, action: AutomationAction, state: InflightRequest, resolved?: ResolvedTargetTab): Promise<unknown> {
+  const { tabId } = resolved ?? (await targetTab(params, state));
   assertNotCancelled(state);
   if (!MUTATING_ACTION_KINDS.has(action.kind)) return runInIsolatedWorld(tabId, action);
   return enqueueTabMutation(tabId, async () => {
@@ -1283,7 +1435,8 @@ async function runAction(params: Record<string, unknown>, action: AutomationActi
 }
 
 async function runUpload(params: Record<string, unknown>, state: InflightRequest): Promise<unknown> {
-  const tabId = await targetTab(params, state);
+  const resolved = await targetTab(params, state);
+  const { tabId } = resolved;
   assertNotCancelled(state);
   const ref = readString(params, 'ref', 128);
   const assembled = uploads.addChunk(params, tabId, ref, state.sessionKey);
@@ -1298,7 +1451,7 @@ async function runUpload(params: Record<string, unknown>, state: InflightRequest
       return result;
     });
   }
-  return runAction(params, { kind: 'upload', ref, files: assembled.files }, state);
+  return runAction(params, { kind: 'upload', ref, files: assembled.files }, state, resolved);
 }
 
 interface TabNavigationWait {
@@ -1306,7 +1459,7 @@ interface TabNavigationWait {
   cancel: () => void;
 }
 
-const INTERACTIVE_PROBE_MS = 150;
+const INTERACTIVE_PROBE_BACKOFF_MS = [25, 50, 150] as const;
 
 /**
  * Marks the current document before a navigation is triggered. Interactive
@@ -1366,6 +1519,7 @@ export function createTabInteractiveWait(tabId: number, mark: string): TabNaviga
     rejectWait = reject;
   });
   const probe = async (): Promise<void> => {
+    let attempt = 0;
     while (!settled) {
       try {
         const [result] = await chrome.scripting.executeScript({
@@ -1387,8 +1541,10 @@ export function createTabInteractiveWait(tabId: number, mark: string): TabNaviga
       } catch {
         // No committed document yet, or the probe raced a navigation commit.
       }
+      const delayMs = INTERACTIVE_PROBE_BACKOFF_MS[Math.min(attempt, INTERACTIVE_PROBE_BACKOFF_MS.length - 1)]!;
+      attempt += 1;
       await new Promise<void>((resolve) => {
-        timer = setTimeout(resolve, INTERACTIVE_PROBE_MS);
+        timer = setTimeout(resolve, delayMs);
       });
     }
   };
@@ -1446,21 +1602,27 @@ interface PreparedNavigationWait extends TabNavigationWait {
  * always scrubbed once the wait settles or is cancelled, covering
  * same-document (hash) navigations where the old document survives.
  */
-async function prepareNavigationWait(tabId: number, params: Record<string, unknown>): Promise<PreparedNavigationWait> {
+async function prepareNavigationWait(tabId: number, params: Record<string, unknown>, state?: InflightRequest): Promise<PreparedNavigationWait> {
+  const wireCancellation = (prepared: PreparedNavigationWait): PreparedNavigationWait => {
+    if (state) {
+      void cancellationSignal(state).catch(() => prepared.cancel());
+    }
+    return prepared;
+  };
   const waitUntil = readWaitUntil(params);
-  if (waitUntil !== 'interactive') return createNavigationWait(tabId, waitUntil);
+  if (waitUntil !== 'interactive') return wireCancellation(createNavigationWait(tabId, waitUntil));
   const mark = crypto.randomUUID();
   try {
     await stampNavigationMark(tabId, mark);
   } catch {
-    return createNavigationWait(tabId, 'load');
+    return wireCancellation(createNavigationWait(tabId, 'load'));
   }
   const wait = createNavigationWait(tabId, waitUntil, mark);
   const cancel = wait.cancel;
   const scrub = (): void => {
     void clearNavigationMark(tabId, mark);
   };
-  return {
+  return wireCancellation({
     // The inner race cancels both arms before this finally runs, so no probe
     // can resolve from the scrubbed mark afterwards.
     promise: wait.promise.finally(scrub),
@@ -1469,7 +1631,7 @@ async function prepareNavigationWait(tabId: number, params: Record<string, unkno
       cancel();
       scrub();
     },
-  };
+  });
 }
 
 export function createTabNavigationWait(tabId: number): TabNavigationWait {
@@ -1614,10 +1776,20 @@ async function runConsoleCommand(
   command: 'console.start' | 'console.read' | 'console.stop',
   clear: boolean,
 ): Promise<unknown> {
-  const [result] = await chrome.scripting.executeScript({
+  await restoreCaptureKeys();
+  const keyInfo = command === 'console.start'
+    ? getOrCreateCaptureKey(consoleCaptureKeys, tabId, 'overseer.console')
+    : { key: consoleCaptureKeys.get(tabId) ?? '', created: false };
+  const stateKey = keyInfo.key;
+  if (!stateKey) {
+    return command === 'console.read' ? { installed: false, entries: [] } : { installed: false, stopped: false };
+  }
+  let result: chrome.scripting.InjectionResult | undefined;
+  try {
+    [result] = await chrome.scripting.executeScript({
     target: { tabId },
     world: 'MAIN',
-    func: (operation: string, shouldClear: boolean, leaseMs: number): unknown => {
+    func: (operation: string, shouldClear: boolean, leaseMs: number, captureKey: string): unknown => {
       type ConsoleLevel = 'debug' | 'info' | 'log' | 'warn' | 'error';
       type ConsoleEntry = { level: ConsoleLevel; timestamp: number; text: string };
       type ConsoleState = {
@@ -1626,17 +1798,19 @@ async function runConsoleCommand(
         expiresAt: number;
         timer?: ReturnType<typeof setTimeout>;
       };
-      const root = globalThis as typeof globalThis & { __overseerConsoleV1?: ConsoleState };
+      const slot = Symbol.for(captureKey);
+      const root = globalThis as Record<PropertyKey, unknown>;
+      const readState = (): ConsoleState | undefined => root[slot] as ConsoleState | undefined;
       const levels: ConsoleLevel[] = ['debug', 'info', 'log', 'warn', 'error'];
       const restore = (state: ConsoleState): void => {
-        if (root.__overseerConsoleV1 !== state) return;
+        if (readState() !== state) return;
         clearTimeout(state.timer);
         state.timer = undefined;
         for (const level of levels) console[level] = state.originals[level];
-        delete root.__overseerConsoleV1;
+        Reflect.deleteProperty(root, slot);
       };
       if (operation === 'console.start') {
-        const existing = root.__overseerConsoleV1;
+        const existing = readState();
         if (existing && existing.expiresAt > Date.now()) return { installed: true, entries: existing.entries.length };
         if (existing) restore(existing);
         const state: ConsoleState = {
@@ -1660,11 +1834,11 @@ async function runConsoleCommand(
             state.originals[level].apply(console, args);
           };
         }
-        root.__overseerConsoleV1 = state;
+        Object.defineProperty(root, slot, { value: state, enumerable: false, configurable: true, writable: false });
         state.timer = setTimeout(() => restore(state), leaseMs);
         return { installed: true, entries: 0 };
       }
-      const state = root.__overseerConsoleV1;
+      const state = readState();
       if (operation === 'console.read') {
         if (!state || state.expiresAt <= Date.now()) {
           if (state) restore(state);
@@ -1677,8 +1851,21 @@ async function runConsoleCommand(
       if (state) restore(state);
       return { installed: false, stopped: Boolean(state) };
     },
-    args: [command, clear, CONSOLE_LEASE_MS],
+    args: [command, clear, CONSOLE_LEASE_MS, stateKey],
   });
+  } catch (error) {
+    if (command === 'console.start' && keyInfo.created) {
+      consoleCaptureKeys.delete(tabId);
+    }
+    throw error;
+  }
+  if (command === 'console.start') {
+    consoleCaptureTabs.add(tabId);
+    if (keyInfo.created) await persistCaptureKeys();
+  } else if (command === 'console.stop') {
+    consoleCaptureTabs.delete(tabId);
+    if (consoleCaptureKeys.delete(tabId)) await persistCaptureKeys();
+  }
   return result?.result;
 }
 
@@ -1695,10 +1882,22 @@ async function cleanupSessionCaptures(): Promise<void> {
 }
 
 export async function runNetworkCommand(tabId: number, command: 'network.start' | 'network.read' | 'network.stop'): Promise<unknown> {
-  const [result] = await chrome.scripting.executeScript({
+  await restoreCaptureKeys();
+  const keyInfo = command === 'network.start'
+    ? getOrCreateCaptureKey(networkCaptureKeys, tabId, 'overseer.network')
+    : { key: networkCaptureKeys.get(tabId) ?? '', created: false };
+  const stateKey = keyInfo.key;
+  if (!stateKey) {
+    return command === 'network.read'
+      ? { installed: false, beacons: [], dropped: 0 }
+      : { installed: false, stopped: false, beacons: [], dropped: 0 };
+  }
+  let result: chrome.scripting.InjectionResult | undefined;
+  try {
+    [result] = await chrome.scripting.executeScript({
     target: { tabId },
     world: 'MAIN',
-    func: (operation: string, leaseMs: number, maxEntries: number): unknown => {
+    func: (operation: string, leaseMs: number, maxEntries: number, captureKey: string): unknown => {
       type BeaconEntry = {
         timestamp: number;
         kind: 'beacon';
@@ -1717,9 +1916,11 @@ export async function runNetworkCommand(tabId: number, command: 'network.start' 
         dropped: number;
         timer?: ReturnType<typeof setTimeout>;
       };
-      const root = globalThis as typeof globalThis & { __overseerNetworkV1?: NetworkState };
+      const slot = Symbol.for(captureKey);
+      const root = globalThis as Record<PropertyKey, unknown>;
+      const readState = (): NetworkState | undefined => root[slot] as NetworkState | undefined;
       const restore = (state: NetworkState): void => {
-        if (root.__overseerNetworkV1 !== state) return;
+        if (readState() !== state) return;
         clearTimeout(state.timer);
         state.timer = undefined;
         // Restore only our own wrapper; a later page override is left alone.
@@ -1727,7 +1928,7 @@ export async function runNetworkCommand(tabId: number, command: 'network.start' 
           if (state.ownProperty) navigator.sendBeacon = state.original;
           else Reflect.deleteProperty(navigator, 'sendBeacon');
         }
-        delete root.__overseerNetworkV1;
+        Reflect.deleteProperty(root, slot);
       };
       const safeUrl = (raw: unknown): string => {
         try {
@@ -1757,7 +1958,7 @@ export async function runNetworkCommand(tabId: number, command: 'network.start' 
         return 0;
       };
       if (operation === 'network.start') {
-        const existing = root.__overseerNetworkV1;
+        const existing = readState();
         if (existing && existing.expiresAt > Date.now()) return { installed: true, beacons: existing.beacons.length, dropped: existing.dropped };
         if (existing) restore(existing);
         const original = navigator.sendBeacon;
@@ -1778,11 +1979,11 @@ export async function runNetworkCommand(tabId: number, command: 'network.start' 
         } as typeof navigator.sendBeacon;
         state = { beacons: [], original, wrapper, ownProperty, expiresAt: Date.now() + leaseMs, dropped: 0 };
         navigator.sendBeacon = wrapper;
-        root.__overseerNetworkV1 = state;
+        Object.defineProperty(root, slot, { value: state, enumerable: false, configurable: true, writable: false });
         state.timer = setTimeout(() => restore(state), leaseMs);
         return { installed: true, beacons: 0, dropped: 0 };
       }
-      const state = root.__overseerNetworkV1;
+      const state = readState();
       if (operation === 'network.read') {
         if (!state || state.expiresAt <= Date.now()) {
           if (state) restore(state);
@@ -1796,8 +1997,21 @@ export async function runNetworkCommand(tabId: number, command: 'network.start' 
       if (state) restore(state);
       return { installed: false, stopped, beacons, dropped };
     },
-    args: [command, NETWORK_LEASE_MS, MAX_BEACON_ENTRIES],
+    args: [command, NETWORK_LEASE_MS, MAX_BEACON_ENTRIES, stateKey],
   });
+  } catch (error) {
+    if (command === 'network.start' && keyInfo.created) {
+      networkCaptureKeys.delete(tabId);
+    }
+    throw error;
+  }
+  if (command === 'network.start') {
+    networkCaptureTabs.add(tabId);
+    if (keyInfo.created) await persistCaptureKeys();
+  } else if (command === 'network.stop') {
+    networkCaptureTabs.delete(tabId);
+    if (networkCaptureKeys.delete(tabId)) await persistCaptureKeys();
+  }
   return result?.result;
 }
 
@@ -1816,11 +2030,13 @@ export function redactNetworkResourceUrl(rawUrl: string): string {
 }
 
 async function readNetworkMetadata(tabId: number, requestedLimit: number): Promise<unknown> {
+  await restoreCaptureKeys();
   const limit = Math.min(Math.max(requestedLimit, 1), 200);
+  const stateKey = networkCaptureKeys.get(tabId) ?? '';
   const [result] = await chrome.scripting.executeScript({
     target: { tabId },
     world: 'MAIN',
-    func: (entryLimit: number, beaconLimit: number): unknown => {
+    func: (entryLimit: number, beaconLimit: number, captureKey: string): unknown => {
       const entries = performance.getEntriesByType('resource')
         .slice(-entryLimit)
         .map((entry) => {
@@ -1834,11 +2050,13 @@ async function readNetworkMetadata(tabId: number, requestedLimit: number): Promi
             decoded_body_size: Number.isFinite(resource.decodedBodySize) ? resource.decodedBodySize : 0,
           };
         });
-      const state = (globalThis as typeof globalThis & { __overseerNetworkV1?: { beacons: unknown[]; dropped: number; expiresAt: number } }).__overseerNetworkV1;
+      const state = captureKey
+        ? ((globalThis as Record<PropertyKey, unknown>)[Symbol.for(captureKey)] as { beacons: unknown[]; dropped: number; expiresAt: number } | undefined)
+        : undefined;
       const live = Boolean(state && state.expiresAt > Date.now());
       return { entries, beacons: live ? state!.beacons.slice(-beaconLimit) : [], installed: live, dropped: state?.dropped ?? 0 };
     },
-    args: [limit, MAX_BEACON_ENTRIES],
+    args: [limit, MAX_BEACON_ENTRIES, stateKey],
   });
   const raw = (result as { result?: { entries?: unknown; beacons?: unknown; dropped?: unknown; installed?: unknown } } | undefined)?.result;
   const entries = Array.isArray(raw?.entries) ? raw.entries.map((entry: unknown) => {
@@ -1935,11 +2153,17 @@ async function runBatch(params: Record<string, unknown>, state: InflightRequest)
   let results: BatchResult[];
   if (maxParallel === 1) {
     results = [];
+    let estimatedBytes = serializedFrameBytes(responseOk('batch', { results: [] }));
     for (const [index, action] of actions.entries()) {
       const result = await execute(action, index);
       results.push(result);
       if (!result.ok && params.stop_on_error !== false) break;
-      if (!isBoundedNativeFrame(responseOk('batch', { results }))) {
+      const itemBytes = serializedFrameBytes(result);
+      if (!Number.isFinite(itemBytes)) {
+        throw new DispatchError('batch_result_too_large', 'Batch results exceed the native response limit.', 'Use fewer actions or smaller observation limits.');
+      }
+      estimatedBytes += itemBytes + (results.length > 1 ? 1 : 0);
+      if (estimatedBytes > MAX_NATIVE_FRAME_BYTES) {
         throw new DispatchError('batch_result_too_large', 'Batch results exceed the native response limit.', 'Use fewer actions or smaller observation limits.');
       }
     }
@@ -1995,17 +2219,22 @@ function requestUpdateStatus(action: UpdateAction): boolean {
 }
 
 async function popupState(): Promise<unknown> {
-  const [activeTab] = await browser.tabs.query({ active: true, lastFocusedWindow: true });
-  const sessionsState = await sessionRegistry.list();
+  await backgroundStateReady;
+  const [[activeTab], sessionsState, scriptsAvailable] = await Promise.all([
+    browser.tabs.query({ active: true, lastFocusedWindow: true }),
+    sessionRegistry.list(),
+    userScriptsAvailable(),
+  ]);
+  const permissions = await getPermissionState(activeTab?.url);
   const session = sessionsState.find((candidate) => activeTab?.id !== undefined && (candidate.ownedTabIds.includes(activeTab.id) || candidate.borrowedTabIds.includes(activeTab.id)));
   return {
     connected,
     native_enabled: nativeEnabled,
     native_error: lastNativeError,
     evaluate_enabled: evaluateEnabled,
-    user_scripts_available: await userScriptsAvailable(),
+    user_scripts_available: scriptsAvailable,
     takeover_requested: takeoverRequested,
-    permissions: await getPermissionState(activeTab?.url),
+    permissions,
     sessions: sessionsState,
     active_tab: activeTab ? popupTabDetails(activeTab, session) : null,
     update: updateStatus,
@@ -2041,10 +2270,6 @@ async function popupReturnActive(sessionKey?: unknown): Promise<unknown> {
   }
 }
 
-async function loadCapability(): Promise<void> {
-  const value = (await browser.storage.local.get([CAPABILITY_STORAGE_KEY]))[CAPABILITY_STORAGE_KEY];
-  evaluateEnabled = value === true;
-}
 function timeoutError(): DispatchError {
   return new DispatchError('timeout', 'Browser operation exceeded its bounded timeout.');
 }
@@ -2056,6 +2281,8 @@ function cancellationError(): DispatchError {
 function markTimedOut(state: InflightRequest): void {
   state.timedOut = true;
   state.cancelled = true;
+  state.cancelSignalReject?.(timeoutError());
+  state.cancelSignalReject = undefined;
 }
 
 export function markCancelled(state: InflightRequest): void {
@@ -2200,6 +2427,7 @@ async function createUserWindowTab(
   url: string | undefined,
   params: Record<string, unknown>,
   focus: boolean,
+  state?: InflightRequest,
 ): Promise<chrome.tabs.Tab> {
   if (url !== undefined && !isNavigableUrl(url)) {
     throw new DispatchError('invalid_url', 'Only http and https navigation is allowed.');
@@ -2209,7 +2437,7 @@ async function createUserWindowTab(
   const tab = await sessions.createTab(undefined, { windowId: targetWindowId, focus, trackAsBorrowed: true });
   if (url === undefined) return tab;
   if (tab.id === undefined) throw new DispatchError('tab_required', 'Chrome did not return the new tab id.');
-  const navigation = await prepareNavigationWait(tab.id, params);
+  const navigation = await prepareNavigationWait(tab.id, params, state);
   try {
     await browser.tabs.update(tab.id, { url });
     return await navigation.promise;

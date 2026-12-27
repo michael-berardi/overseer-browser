@@ -10,7 +10,7 @@ const MOBILE_HEIGHT_RANGE = [200, 3000] as const;
 /** Window sizes come back in whole pixels; display scaling can shift them by a pixel or two. */
 const SIZE_TOLERANCE_PX = 2;
 const VIEWPORT_READ_ATTEMPTS = 15;
-const VIEWPORT_READ_DELAY_MS = 100;
+const VIEWPORT_READ_BACKOFF_MS = [20, 40, 80, 100] as const;
 
 /** Requested page viewport (CSS pixels) of a mobile Agent Window. */
 export interface MobileWindowRequest {
@@ -49,6 +49,7 @@ export class SessionManager {
   private state: SessionState | null = null;
   private loadPromise: Promise<void> | null = null;
   private lifecycle: Promise<void> = Promise.resolve();
+  private persistChain: Promise<void> = Promise.resolve();
   private refreshPromise: Promise<Browser.tabs.Tab[]> | null = null;
 
   private readonly storageKey: string;
@@ -56,7 +57,7 @@ export class SessionManager {
   constructor(
     private readonly releaseHook?: SessionReleaseHook,
     readonly sessionKey = 'default',
-    private readonly assertTabAvailable?: (tabId: number) => Promise<void>,
+    private readonly assertTabAvailable?: (tabId: number, tab?: Browser.tabs.Tab) => Promise<void>,
   ) {
     this.storageKey = sessionKey === 'default' ? SESSION_STORAGE_KEY : `${SESSION_STORAGE_PREFIX}${sessionKey}`;
   }
@@ -94,16 +95,51 @@ export class SessionManager {
     }
   }
 
+  private async rethrowOrSessionRequired(error: unknown): Promise<never> {
+    await this.discardClosedAgentWindow();
+    if (!this.state) {
+      throw new SessionError('session_required', 'Start a browser session before using this command.');
+    }
+    throw error;
+  }
+
+  async onWindowRemoved(windowId: number): Promise<boolean> {
+    return this.serializeLifecycle(async () => {
+      await this.load();
+      const state = this.state;
+      if (!state || state.agentWindowId !== windowId) return false;
+      const tabIds = [...new Set([...state.ownedTabIds, ...state.borrowedTabIds])];
+      await Promise.all(tabIds.map((tabId) => this.releaseTabBestEffort(tabId)));
+      if (this.state?.sessionId !== state.sessionId) return false;
+      this.state = null;
+      await this.persist();
+      return true;
+    });
+  }
+
   private serializeLifecycle<T>(operation: () => Promise<T>): Promise<T> {
     const result = this.lifecycle.then(operation, operation);
     this.lifecycle = result.then(() => undefined, () => undefined);
     return result;
   }
 
-  private async persist(): Promise<void> {
-    if (this.state) await browser.storage.session.set({ [this.storageKey]: this.state });
-    else await browser.storage.session.remove(this.storageKey);
+  private persist(expectedSessionId?: string): Promise<void> {
+    const snapshot = this.state
+      ? { ...this.state, ownedTabIds: [...this.state.ownedTabIds], borrowedTabIds: [...this.state.borrowedTabIds] }
+      : null;
+    const targetSessionId = expectedSessionId ?? snapshot?.sessionId;
+    const write = async (): Promise<void> => {
+      if (expectedSessionId !== undefined && this.state?.sessionId !== expectedSessionId) return;
+      if (snapshot !== null && this.state?.sessionId !== targetSessionId) return;
+      if (snapshot === null && this.state !== null) return;
+      if (snapshot) await browser.storage.session.set({ [this.storageKey]: snapshot });
+      else await browser.storage.session.remove(this.storageKey);
+    };
+    const result = this.persistChain.then(write, write);
+    this.persistChain = result.then(() => undefined, () => undefined);
+    return result;
   }
+
   private async releaseTabBestEffort(tabId: number): Promise<void> {
     if (!this.releaseHook) return;
     try {
@@ -123,7 +159,7 @@ export class SessionManager {
   private async refreshAgentTabsNow(): Promise<Browser.tabs.Tab[]> {
     const state = this.state;
     if (!state || state.agentWindowId === null) return [];
-    const tabs = await browser.tabs.query({ windowId: state.agentWindowId });
+    const tabs = await browser.tabs.query({ windowId: state.agentWindowId }).catch((error) => this.rethrowOrSessionRequired(error));
     if (this.state?.sessionId !== state.sessionId) return [];
     const ids = tabs.map((tab) => tab.id).filter((id): id is number => id !== undefined);
     const activeOwnedTabId = tabs.find((tab) => tab.active && tab.id !== undefined)?.id;
@@ -141,7 +177,7 @@ export class SessionManager {
     const selectionChanged = selectedTabId !== state.selectedTabId;
     if (ownedTabsChanged) state.ownedTabIds = ids;
     if (selectionChanged) state.selectedTabId = selectedTabId;
-    if (ownedTabsChanged || selectionChanged) await this.persist();
+    if (ownedTabsChanged || selectionChanged) await this.persist(state.sessionId);
     return tabs;
   }
 
@@ -196,7 +232,7 @@ export class SessionManager {
           borrowedTabIds: [],
           startedAtMs: Date.now(),
         };
-        await this.persist();
+        await this.persist(this.state.sessionId);
         return { ...this.state, connected: true, started: true };
       }
       // Never raise or focus the Agent Window: it runs in the operator's own
@@ -238,7 +274,7 @@ export class SessionManager {
         selectedTabId: tabIds[0],
         startedAtMs: Date.now(),
       };
-      await this.persist();
+      await this.persist(this.state.sessionId);
       return { ...this.state, connected: true, started: true, ...(viewport ? { viewport } : {}) };
     });
   }
@@ -248,7 +284,7 @@ export class SessionManager {
       await this.load();
       if (!this.state) return { stopped: false, returnedTabIds: [] };
       const previous = this.state;
-      for (const tabId of new Set([...previous.ownedTabIds, ...previous.borrowedTabIds])) await this.releaseTabBestEffort(tabId);
+      await Promise.all([...new Set([...previous.ownedTabIds, ...previous.borrowedTabIds])].map((tabId) => this.releaseTabBestEffort(tabId)));
       this.state = null;
       await this.persist();
       if (previous.agentWindowId !== null) {
@@ -268,7 +304,7 @@ export class SessionManager {
       const previous = state.paused;
       state.paused = paused;
       try {
-        await this.persist();
+        await this.persist(state.sessionId);
       } catch (error) {
         state.paused = paused || previous;
         throw error;
@@ -304,6 +340,8 @@ export class SessionManager {
     try {
       resized = await browser.windows.update(state.agentWindowId, updates);
     } catch {
+      await this.discardClosedAgentWindow();
+      if (!this.state) throw new SessionError('session_required', 'Start a browser session before using this command.');
       if (updates.left !== undefined || updates.top !== undefined) {
         throw new SessionError('window_resize_failed', 'The Agent Window could not be resized.', 'Move the dedicated window onto a visible display and retry.');
       }
@@ -326,7 +364,7 @@ export class SessionManager {
     if (state.agentWindowId === null) throw new SessionError('viewport_unreadable', 'A user-window session has no Agent Window to measure.');
     const [activeTab] = await browser.tabs.query({ windowId: state.agentWindowId, active: true });
     if (activeTab?.id === undefined) throw new SessionError('viewport_unreadable', 'The Agent Window has no active tab to measure.');
-    return readViewport(activeTab.id, state.agentWindowId);
+    return readViewport(activeTab.id, state.agentWindowId, activeTab.url);
   }
 
   async listTabs(): Promise<Browser.tabs.Tab[]> {
@@ -349,18 +387,19 @@ export class SessionManager {
         throw new SessionError('invalid_url', 'Only http and https navigation is allowed.');
       }
       if (options?.trackAsBorrowed) {
-        const shouldFocus = options.focus === true;
-        let tab: Browser.tabs.Tab | undefined;
-        if (options.windowId !== undefined) {
-          tab = await browser.tabs.create({ windowId: options.windowId, url: url ?? 'about:blank', active: shouldFocus });
-        } else {
-          const created = await browser.windows.create({ focused: shouldFocus, type: 'normal', url: url ?? 'about:blank' });
-          tab = created?.tabs?.[0];
+        if (options.windowId === undefined) {
+          throw new SessionError(
+            'window_required',
+            'No open user browser window is available.',
+            'Open a normal Chrome window or use an isolated Agent Window session instead.',
+          );
         }
+        const shouldFocus = options.focus === true;
+        const tab = await browser.tabs.create({ windowId: options.windowId, url: url ?? 'about:blank', active: shouldFocus });
         if (tab?.id === undefined) throw new Error('Chrome did not return a tab id.');
         if (!state.borrowedTabIds.includes(tab.id)) state.borrowedTabIds.push(tab.id);
         state.selectedTabId = tab.id;
-        await this.persist();
+        await this.persist(state.sessionId);
         if (shouldFocus && tab.windowId !== undefined) {
           await browser.windows.update(tab.windowId, { focused: true });
         }
@@ -374,11 +413,11 @@ export class SessionManager {
       if (state.mobile) {
         throw new SessionError('mobile_window_single_tab', 'A mobile Agent Window holds exactly one tab.', 'Navigate the existing tab instead of creating another.');
       }
-      const tab = await browser.tabs.create({ windowId: state.agentWindowId, url: url ?? 'about:blank', active: true });
+      const tab = await browser.tabs.create({ windowId: state.agentWindowId, url: url ?? 'about:blank', active: true }).catch((error) => this.rethrowOrSessionRequired(error));
       if (tab.id === undefined) throw new Error('Chrome did not return a tab id.');
       if (!state.ownedTabIds.includes(tab.id)) state.ownedTabIds.push(tab.id);
       state.selectedTabId = tab.id;
-      await this.persist();
+      await this.persist(state.sessionId);
       if (options?.focus === true) {
         await browser.windows.update(state.agentWindowId, { focused: true });
       }
@@ -389,11 +428,11 @@ export class SessionManager {
   async selectTab(tabId: number): Promise<Browser.tabs.Tab> {
     return this.serializeLifecycle(async () => {
       const state = await this.requireState();
-      if (!(await this.ownsTab(tabId))) throw new SessionError('tab_not_owned', 'Tab is not owned or borrowed by this session.');
       const tab = await browser.tabs.get(tabId);
+      if (!(await this.ownsTab(tabId, tab))) throw new SessionError('tab_not_owned', 'Tab is not owned or borrowed by this session.');
       await browser.tabs.update(tabId, { active: true });
       state.selectedTabId = tabId;
-      await this.persist();
+      await this.persist(state.sessionId);
       return { ...tab, active: true };
     });
   }
@@ -401,15 +440,23 @@ export class SessionManager {
   async focusTab(tabId?: number): Promise<Browser.tabs.Tab> {
     return this.serializeLifecycle(async () => {
       const state = await this.requireState();
-      const targetId = tabId ?? (await this.getSelectedTabId());
-      if (!(await this.ownsTab(targetId))) throw new SessionError('tab_not_owned', 'Tab is not owned or borrowed by this session.');
-      const tab = await browser.tabs.get(targetId);
+      let targetId: number;
+      let tab: Browser.tabs.Tab;
+      if (tabId === undefined) {
+        const selected = await this.getSelectedTab();
+        targetId = selected.tabId;
+        tab = selected.tab;
+      } else {
+        targetId = tabId;
+        tab = await browser.tabs.get(targetId);
+        if (!(await this.ownsTab(targetId, tab))) throw new SessionError('tab_not_owned', 'Tab is not owned or borrowed by this session.');
+      }
       await browser.tabs.update(targetId, { active: true });
       if (tab.windowId !== undefined) {
         await browser.windows.update(tab.windowId, { focused: true });
       }
       state.selectedTabId = targetId;
-      await this.persist();
+      await this.persist(state.sessionId);
       return { ...tab, active: true };
     });
   }
@@ -437,7 +484,7 @@ export class SessionManager {
       state.ownedTabIds = state.ownedTabIds.filter((id) => id !== tabId);
       state.borrowedTabIds = state.borrowedTabIds.filter((id) => id !== tabId);
       if (state.selectedTabId === tabId) state.selectedTabId = state.ownedTabIds[0] ?? state.borrowedTabIds[0];
-      await this.persist();
+      await this.persist(state.sessionId);
       return { closed: true };
     });
   }
@@ -445,12 +492,12 @@ export class SessionManager {
   async borrowTab(tabId: number): Promise<Browser.tabs.Tab> {
     return this.serializeLifecycle(async () => {
       const state = await this.requireState();
-      await this.assertTabAvailable?.(tabId);
       const tab = await browser.tabs.get(tabId);
+      await this.assertTabAvailable?.(tabId, tab);
       if ((state.agentWindowId !== null && tab.windowId === state.agentWindowId) || state.ownedTabIds.includes(tabId) || state.borrowedTabIds.includes(tabId)) {
         if (state.agentWindowId !== null && tab.windowId === state.agentWindowId && !state.ownedTabIds.includes(tabId)) state.ownedTabIds.push(tabId);
         state.selectedTabId = tabId;
-        await this.persist();
+        await this.persist(state.sessionId);
         return tab;
       }
       if (!tab.url || !isNavigableUrl(tab.url)) {
@@ -458,10 +505,11 @@ export class SessionManager {
       }
       state.borrowedTabIds.push(tabId);
       state.selectedTabId = tabId;
-      await this.persist();
+      await this.persist(state.sessionId);
       return tab;
     });
   }
+
   async returnTab(tabId: number): Promise<{ returned: boolean }> {
     return this.serializeLifecycle(async () => {
       const state = await this.requireState();
@@ -469,7 +517,7 @@ export class SessionManager {
       if (wasBorrowed) await this.releaseTabBestEffort(tabId);
       state.borrowedTabIds = state.borrowedTabIds.filter((id) => id !== tabId);
       if (state.selectedTabId === tabId) state.selectedTabId = state.ownedTabIds[0] ?? state.borrowedTabIds[0];
-      await this.persist();
+      await this.persist(state.sessionId);
       return { returned: wasBorrowed };
     });
   }
@@ -485,63 +533,101 @@ export class SessionManager {
 
   async requireState(): Promise<SessionState> {
     await this.load();
-    await this.discardClosedAgentWindow();
     if (!this.state) throw new SessionError('session_required', 'Start a browser session before using this command.');
     return this.state;
   }
 
-  async ownsTab(tabId: number): Promise<boolean> {
+  async ownsTab(tabId: number, prefetchedTab?: Browser.tabs.Tab): Promise<boolean> {
     const state = await this.requireState();
-    await this.assertTabAvailable?.(tabId);
+    const knownOwned = state.ownedTabIds.includes(tabId);
+    const knownBorrowed = state.borrowedTabIds.includes(tabId);
     let tab: Browser.tabs.Tab;
-    try {
-      tab = await browser.tabs.get(tabId);
-    } catch {
-      state.ownedTabIds = state.ownedTabIds.filter((id) => id !== tabId);
-      state.borrowedTabIds = state.borrowedTabIds.filter((id) => id !== tabId);
-      if (state.selectedTabId === tabId) state.selectedTabId = undefined;
-      await this.persist();
-      return false;
+    if (prefetchedTab && prefetchedTab.id === tabId) {
+      tab = prefetchedTab;
+    } else {
+      try {
+        tab = await browser.tabs.get(tabId);
+      } catch {
+        if (knownOwned || knownBorrowed || state.selectedTabId === tabId) {
+          state.ownedTabIds = state.ownedTabIds.filter((id) => id !== tabId);
+          state.borrowedTabIds = state.borrowedTabIds.filter((id) => id !== tabId);
+          if (state.selectedTabId === tabId) state.selectedTabId = undefined;
+          await this.persist(state.sessionId);
+        }
+        return false;
+      }
     }
-    if (state.borrowedTabIds.includes(tabId)) return true;
+    if (knownBorrowed) return true;
     if (state.agentWindowId !== null && tab.windowId === state.agentWindowId) {
-      if (!state.ownedTabIds.includes(tabId)) {
+      if (!knownOwned) {
+        await this.assertTabAvailable?.(tabId, tab);
         state.ownedTabIds.push(tabId);
-        await this.persist();
+        await this.persist(state.sessionId);
       }
       return true;
     }
-    if (state.ownedTabIds.includes(tabId)) {
+    if (knownOwned) {
       state.ownedTabIds = state.ownedTabIds.filter((id) => id !== tabId);
       if (state.selectedTabId === tabId) state.selectedTabId = undefined;
-      await this.persist();
+      await this.persist(state.sessionId);
     }
+    await this.assertTabAvailable?.(tabId, tab);
     return false;
   }
 
-  async getSelectedTabId(): Promise<number> {
+  async getSelectedTab(): Promise<{ tabId: number; tab: Browser.tabs.Tab; state: SessionState }> {
     const state = await this.requireState();
-    if (state.selectedTabId !== undefined && state.borrowedTabIds.includes(state.selectedTabId) && await this.ownsTab(state.selectedTabId)) {
-      return state.selectedTabId;
-    }
-    if (state.agentWindowId !== null) {
-      const [activeOwnedTab] = await browser.tabs.query({ windowId: state.agentWindowId, active: true });
-      if (activeOwnedTab?.id !== undefined && await this.ownsTab(activeOwnedTab.id)) {
-        if (state.selectedTabId !== activeOwnedTab.id) {
-          state.selectedTabId = activeOwnedTab.id;
-          await this.persist();
-        }
-        return activeOwnedTab.id;
+    if (state.selectedTabId !== undefined && state.borrowedTabIds.includes(state.selectedTabId)) {
+      try {
+        const tab = await browser.tabs.get(state.selectedTabId);
+        return { tabId: state.selectedTabId, tab, state };
+      } catch {
+        state.borrowedTabIds = state.borrowedTabIds.filter((id) => id !== state.selectedTabId);
+        state.selectedTabId = undefined;
+        await this.persist(state.sessionId);
       }
     }
-
-    if (state.selectedTabId !== undefined && await this.ownsTab(state.selectedTabId)) return state.selectedTabId;
+    if (state.agentWindowId !== null) {
+      const [activeOwnedTab] = await browser.tabs.query({ windowId: state.agentWindowId, active: true }).catch((error) => this.rethrowOrSessionRequired(error));
+      if (activeOwnedTab?.id !== undefined && activeOwnedTab.windowId === state.agentWindowId) {
+        let changed = false;
+        if (!state.ownedTabIds.includes(activeOwnedTab.id)) {
+          await this.assertTabAvailable?.(activeOwnedTab.id, activeOwnedTab);
+          state.ownedTabIds.push(activeOwnedTab.id);
+          changed = true;
+        }
+        if (state.selectedTabId !== activeOwnedTab.id) {
+          state.selectedTabId = activeOwnedTab.id;
+          changed = true;
+        }
+        if (changed) await this.persist(state.sessionId);
+        return { tabId: activeOwnedTab.id, tab: activeOwnedTab, state };
+      }
+    }
+    if (state.selectedTabId !== undefined) {
+      try {
+        const tab = await browser.tabs.get(state.selectedTabId);
+        if (await this.ownsTab(state.selectedTabId, tab)) {
+          return { tabId: state.selectedTabId, tab, state };
+        }
+      } catch {
+        // Fall through to listTabs fallback.
+      }
+    }
     const tabs = await this.listTabs();
-    const fallback = tabs.find((tab) => tab.id !== undefined)?.id;
-    if (fallback === undefined) throw new SessionError('tab_required', 'The session has no controllable tab.');
-    state.selectedTabId = fallback;
-    await this.persist();
-    return fallback;
+    const fallback = tabs.find((tab) => tab.id !== undefined);
+    if (fallback?.id === undefined) {
+      await this.discardClosedAgentWindow();
+      if (!this.state) throw new SessionError('session_required', 'Start a browser session before using this command.');
+      throw new SessionError('tab_required', 'The session has no controllable tab.');
+    }
+    state.selectedTabId = fallback.id;
+    await this.persist(state.sessionId);
+    return { tabId: fallback.id, tab: fallback, state };
+  }
+
+  async getSelectedTabId(): Promise<number> {
+    return (await this.getSelectedTab()).tabId;
   }
 }
 
@@ -575,23 +661,31 @@ function isMobileRequest(value: unknown): value is MobileWindowRequest {
  * Reads window.innerWidth/innerHeight from the page. The page may still be
  * committing right after the window opens, so a failed injection is retried.
  */
-async function readViewport(tabId: number, windowId?: number): Promise<ViewportReadback> {
+async function readViewport(tabId: number, windowId?: number, tabUrl?: string): Promise<ViewportReadback> {
   let lastError: unknown;
+  const isExtensionPage = typeof tabUrl === 'string' && tabUrl.startsWith('chrome-extension://');
   for (let attempt = 0; attempt < VIEWPORT_READ_ATTEMPTS; attempt += 1) {
-    if (attempt > 0) await new Promise<void>((resolve) => setTimeout(resolve, VIEWPORT_READ_DELAY_MS));
+    if (attempt > 0) {
+      const delayMs = VIEWPORT_READ_BACKOFF_MS[Math.min(attempt - 1, VIEWPORT_READ_BACKOFF_MS.length - 1)]!;
+      await new Promise<void>((resolve) => setTimeout(resolve, delayMs));
+    }
     try {
       let result: Partial<ViewportReadback> | undefined;
-      try {
-        const [injection] = await browser.scripting.executeScript({
-          target: { tabId },
-          func: () => ({ width: window.innerWidth, height: window.innerHeight, devicePixelRatio: window.devicePixelRatio || 1 }),
-        });
-        result = injection?.result as Partial<ViewportReadback> | undefined;
-      } catch (error) {
-        // chrome.scripting cannot reach extension pages, including the Agent
-        // Window placeholder; that page answers a viewport message instead.
-        if (windowId === undefined) throw error;
+      if (isExtensionPage && windowId !== undefined) {
         result = (await browser.runtime.sendMessage({ type: AGENT_WINDOW_VIEWPORT_MESSAGE, windowId })) as Partial<ViewportReadback> | undefined;
+      } else {
+        try {
+          const [injection] = await browser.scripting.executeScript({
+            target: { tabId },
+            func: () => ({ width: window.innerWidth, height: window.innerHeight, devicePixelRatio: window.devicePixelRatio || 1 }),
+          });
+          result = injection?.result as Partial<ViewportReadback> | undefined;
+        } catch (error) {
+          // chrome.scripting cannot reach extension pages, including the Agent
+          // Window placeholder; that page answers a viewport message instead.
+          if (windowId === undefined) throw error;
+          result = (await browser.runtime.sendMessage({ type: AGENT_WINDOW_VIEWPORT_MESSAGE, windowId })) as Partial<ViewportReadback> | undefined;
+        }
       }
       if (Number.isInteger(result?.width) && Number.isInteger(result?.height) && typeof result?.devicePixelRatio === 'number') {
         return { width: result.width!, height: result.height!, devicePixelRatio: result.devicePixelRatio };
@@ -616,9 +710,10 @@ async function readViewport(tabId: number, windowId?: number): Promise<ViewportR
  * the requested width. A shorter screen only limits the height, which is reported.
  */
 async function fitMobileWindow(agentWindow: chrome.windows.Window, wanted: MobileWindowRequest): Promise<ViewportReadback> {
-  const tabId = agentWindow.tabs?.find((tab) => tab.id !== undefined)?.id;
+  const tab = agentWindow.tabs?.find((item) => item.id !== undefined);
+  const tabId = tab?.id;
   if (agentWindow.id === undefined || tabId === undefined) throw new SessionError('viewport_unreadable', 'Chrome did not return the mobile window tab.');
-  let viewport = await readViewport(tabId, agentWindow.id);
+  let viewport = await readViewport(tabId, agentWindow.id, tab?.url);
   for (let correction = 0; correction < 2 && (viewport.width !== wanted.width || viewport.height !== wanted.height); correction += 1) {
     const current = await browser.windows.get(agentWindow.id);
     if (current.width === undefined || current.height === undefined) break;
@@ -626,7 +721,7 @@ async function fitMobileWindow(agentWindow: chrome.windows.Window, wanted: Mobil
       width: Math.max(1, current.width + wanted.width - viewport.width),
       height: Math.max(1, current.height + wanted.height - viewport.height),
     });
-    viewport = await readViewport(tabId, agentWindow.id);
+    viewport = await readViewport(tabId, agentWindow.id, tab?.url);
   }
   if (viewport.width !== wanted.width) {
     throw new SessionError(

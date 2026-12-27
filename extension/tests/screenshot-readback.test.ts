@@ -50,3 +50,28 @@ describe('screenshot readback failures', () => {
     expect(captureVisibleTab).toHaveBeenCalledTimes(1);
   });
 });
+
+describe('screenshot retry cancellation', () => {
+  it('stops retrying immediately when cancelled during a readback retry sleep', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(Date.now() + 1000);
+    let cancelled = false;
+    const query = vi.fn(async () => [{ id: 21, windowId: 7, active: true }]);
+    const captureVisibleTab = vi.fn(async () => {
+      throw new Error('Failed to capture tab: image readback failed');
+    });
+    vi.stubGlobal('browser', { tabs: { query } });
+    vi.stubGlobal('chrome', { tabs: { captureVisibleTab }, scripting: { executeScript: frameProbeInjection() } });
+
+    const pending = captureScreenshot(21, 7, undefined, 'jpeg', () => {
+      if (cancelled) throw new Error('request_cancelled');
+    });
+    const assertion = expect(pending).rejects.toThrow('request_cancelled');
+    // Let first capture attempt fail and enter the 250ms retry sleep, then cancel before it wakes up.
+    await vi.advanceTimersByTimeAsync(100);
+    cancelled = true;
+    await vi.advanceTimersByTimeAsync(200);
+    await assertion;
+    expect(captureVisibleTab).toHaveBeenCalledTimes(1);
+  });
+});

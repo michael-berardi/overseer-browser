@@ -58,4 +58,16 @@ describe('wait.for condition parsing', () => {
     expect(() => parseWaitTarget({ dom_stable_ms: 99 })).toThrowError(WaitError);
     expect(() => parseWaitTarget({ dom_stable_ms: 30_001 })).toThrowError(WaitError);
   });
+
+  it('rejects dom_stable_ms exceeding timeout_ms with invalid_params', () => {
+    expect(() => parseWaitTarget({ dom_stable_ms: 2_000, timeout_ms: 1_000 }))
+      .toThrowError(expect.objectContaining({ code: 'invalid_params' }));
+    expect(() => parseWaitTarget({ dom_stable_ms: WAIT_DEFAULT_TIMEOUT_MS + 1 }))
+      .toThrowError(expect.objectContaining({ code: 'invalid_params' }));
+    expect(parseWaitTarget({ dom_stable_ms: 1_000, timeout_ms: 1_000 })).toEqual({
+      kind: 'page',
+      condition: { type: 'dom_stable', quietMs: 1_000 },
+      timeoutMs: 1_000,
+    });
+  });
 });

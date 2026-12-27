@@ -102,4 +102,11 @@ describe('native protocol validation', () => {
     expect(isBoundedNativeFrame({ result: 1n })).toBe(false);
     expect(isBoundedNativeFrame(cyclic)).toBe(false);
   });
+
+  it('rejects unsafe request_id characters and unexpected top-level keys', () => {
+    expect(parseNativeRequest({ version: 1, kind: 'request', request_id: 'req\n1', command: 'health.status' })).toMatchObject({ ok: false, error: { code: 'invalid_request_id' } });
+    expect(parseNativeRequest({ version: 1, kind: 'request', request_id: 'req 1', command: 'health.status' })).toMatchObject({ ok: false, error: { code: 'invalid_request_id' } });
+    expect(parseNativeRequest({ version: 1, kind: 'request', request_id: 'r1', command: 'health.status', extra: true })).toMatchObject({ ok: false, error: { code: 'invalid_request' } });
+    expect(parseNativeRequest({ version: 1, kind: 'request', request_id: 'req_1.2:3-4', command: 'health.status' }).ok).toBe(true);
+  });
 });

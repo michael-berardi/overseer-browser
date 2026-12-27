@@ -1,5 +1,6 @@
 import { RECORD_CHUNK } from '../src/recording';
 const MAX_CHUNKS = 1200;
+const BASE64_SLICE_BYTES = 0x8000;
 function discard() {
   blob = new Blob(); chunks = []; bytes = 0;
   video?.pause(); if (video) video.srcObject = null;
@@ -71,7 +72,10 @@ chrome.runtime.onMessage.addListener((m, sender, reply) => {
     if (m.action === 'chunk') {
       if (phase !== 'stopped' || !Number.isInteger(m.index) || m.index < 0 || m.index * RECORD_CHUNK >= bytes) throw new Error('Invalid chunk');
       const data = new Uint8Array(await blob.slice(m.index * RECORD_CHUNK, (m.index + 1) * RECORD_CHUNK).arrayBuffer());
-      let text = ''; for (const b of data) text += String.fromCharCode(b);
+      let text = '';
+      for (let offset = 0; offset < data.length; offset += BASE64_SLICE_BYTES) {
+        text += String.fromCharCode(...data.subarray(offset, Math.min(offset + BASE64_SLICE_BYTES, data.length)));
+      }
       return { data: btoa(text), index: m.index };
     }
     if (m.action === 'clear') { generation++; await stop(); clearTimeout(retention); owner = ''; discard(); phase = 'idle'; }

@@ -41,6 +41,16 @@ async function storedSiteAccess(): Promise<{ origins: string[]; unlimited: boole
   };
 }
 
+async function removePermissionsBestEffort(origins: string[]): Promise<boolean> {
+  try {
+    return await browser.permissions.remove({ origins });
+  } catch {
+    // Chrome MV3 rejects removing manifest-required host permissions such as '<all_urls>';
+    // storage.local consent keys remain authoritative in that case.
+    return false;
+  }
+}
+
 export interface PermissionState {
   meetingHosts: true;
   optionalSiteAccess: boolean;
@@ -52,7 +62,7 @@ export interface PermissionState {
 export async function normalizeSiteAccess(): Promise<void> {
   await browser.storage.local.remove(LEGACY_AUTOMATION_ORIGINS_KEY);
   const stored = await storedSiteAccess();
-  if (!stored.unlimited) await browser.permissions.remove({ origins: [ALL_URLS_ORIGIN, ...ALL_SITE_ORIGINS] });
+  if (!stored.unlimited) await removePermissionsBestEffort([ALL_URLS_ORIGIN, ...ALL_SITE_ORIGINS]);
   await browser.storage.local.set({ [SITE_ORIGINS_KEY]: stored.origins });
 }
 
@@ -69,7 +79,7 @@ export async function setCurrentOriginAccess(rawUrl: string, enabled: boolean): 
   const stored = await storedSiteAccess();
   const hadOrigin = stored.origins.includes(origin);
   await browser.storage.local.set({ [SITE_ORIGINS_KEY]: stored.origins.filter((item) => item !== origin) });
-  const removed = await browser.permissions.remove({ origins: [origin] });
+  const removed = await removePermissionsBestEffort([origin]);
   return hadOrigin || removed;
 }
 
@@ -82,7 +92,7 @@ export async function setAllSiteAccess(enabled: boolean): Promise<boolean> {
   }
   const stored = await storedSiteAccess();
   await browser.storage.local.set({ [UNLIMITED_SITE_ACCESS_KEY]: false });
-  const removed = await browser.permissions.remove({ origins: [ALL_URLS_ORIGIN, ...ALL_SITE_ORIGINS] });
+  const removed = await removePermissionsBestEffort([ALL_URLS_ORIGIN, ...ALL_SITE_ORIGINS]);
   return stored.unlimited || removed;
 }
 

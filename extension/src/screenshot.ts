@@ -4,15 +4,24 @@ import { isBoundedNativeFrame } from './protocol';
 export const MAX_SCREENSHOT_FRAME_BYTES = 850 * 1024;
 const JPEG_QUALITIES = [0.78, 0.62, 0.48, 0.34, 0.24];
 const SCALE_FACTORS = [1, 0.8, 0.64, 0.5, 0.4];
+const TARGET_RAW_BYTES = Math.floor((MAX_SCREENSHOT_FRAME_BYTES - 600) * 3 / 4);
+const CAPTURE_JPEG_QUALITY = 82;
 let captureTail: Promise<unknown> = Promise.resolve();
 let nextCaptureAt = 0;
+let activeCaptures = 0;
 
 /** Chrome limits captureVisibleTab per extension, not per Agent Window. */
-function queueCapture<T>(work: () => Promise<T>): Promise<T> {
+function queueCapture<T>(work: (waited: boolean) => Promise<T>): Promise<T> {
+  const hadQueued = activeCaptures > 0;
+  activeCaptures += 1;
   const run = async (): Promise<T> => {
-    const delay = Math.max(0, nextCaptureAt - Date.now());
-    if (delay) await new Promise<void>((resolve) => setTimeout(resolve, delay));
-    return work();
+    try {
+      const delay = Math.max(0, nextCaptureAt - Date.now());
+      if (delay) await new Promise<void>((resolve) => setTimeout(resolve, delay));
+      return await work(hadQueued || delay > 0);
+    } finally {
+      activeCaptures -= 1;
+    }
   };
   const result = captureTail.then(run, run);
   captureTail = result.then(() => undefined, () => undefined);
@@ -24,6 +33,12 @@ export type ScreenshotFormat = 'jpeg' | 'png';
 /** How long a capture waits for the tab to prove it painted a new frame. */
 export const FRAME_PROBE_WAIT_MS = 500;
 
+export interface ScreenshotViewport {
+  width: number;
+  height: number;
+  devicePixelRatio: number;
+}
+
 /**
  * What the tab itself reports about its frame: whether the document is visible,
  * whether two animation frames were served inside the bounded wait, and which
@@ -34,6 +49,7 @@ export interface ScreenshotFrameState {
   painted: boolean;
   scroll: { x: number; y: number };
   frame_at_ms: number;
+  viewport?: ScreenshotViewport;
 }
 
 export interface ScreenshotResult {
@@ -45,7 +61,7 @@ export interface ScreenshotResult {
   height: number;
   cropped: boolean;
   /** The page viewport in CSS pixels and its device pixel ratio when the frame was captured. */
-  viewport?: { width: number; height: number; devicePixelRatio: number };
+  viewport?: ScreenshotViewport;
   /** The captured bitmap before cropping or scaling, in device pixels. */
   source?: { width: number; height: number };
   /** The region of the source bitmap that was kept, in source pixels (the whole frame when not cropped). */
@@ -77,35 +93,94 @@ async function isolatedFrameProbe(waitMs: number): Promise<{
   painted: boolean;
   scroll: { x: number; y: number };
   frame_at_ms: number;
+  viewport: { width: number; height: number; devicePixelRatio: number };
 }> {
-  const visibility = document.visibilityState;
   const read = (painted: boolean) => ({
-    visibility,
+    visibility: document.visibilityState,
     painted,
     scroll: { x: window.scrollX, y: window.scrollY },
     frame_at_ms: Date.now(),
+    viewport: {
+      width: window.innerWidth,
+      height: window.innerHeight,
+      devicePixelRatio: window.devicePixelRatio || 1,
+    },
   });
   // A hidden document serves no animation frames, so it can never have painted.
-  if (visibility !== 'visible') return read(false);
+  if (document.visibilityState !== 'visible') return read(false);
   const wait = Number.isFinite(waitMs) ? Math.min(Math.max(waitMs, 0), 500) : 0;
   if (wait === 0) return read(true);
   return await new Promise<ReturnType<typeof read>>((resolve) => {
     let frames = 0;
     let settled = false;
     let timeout: ReturnType<typeof setTimeout> | undefined;
+    const onVisibilityChange = (): void => {
+      if (document.visibilityState !== 'visible') finish(false);
+    };
     const finish = (painted: boolean): void => {
       if (settled) return;
       settled = true;
       if (timeout !== undefined) clearTimeout(timeout);
-      resolve(read(painted));
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      resolve(read(painted && document.visibilityState === 'visible'));
     };
+    document.addEventListener('visibilitychange', onVisibilityChange, { once: true });
     timeout = setTimeout(() => finish(false), wait);
     const onFrame = (): void => {
+      if (settled) return;
+      if (document.visibilityState !== 'visible') {
+        finish(false);
+        return;
+      }
       frames += 1;
       if (frames >= 2) finish(true);
-      else if (!settled) requestAnimationFrame(onFrame);
+      else requestAnimationFrame(onFrame);
     };
     requestAnimationFrame(onFrame);
+  });
+}
+
+/**
+ * Serialized into the target tab by chrome.scripting.executeScript; waits for
+ * document.visibilityState to become 'visible' up to `timeoutMs` via a
+ * `visibilitychange` listener instead of blind polling.
+ */
+async function isolatedVisibilityWait(timeoutMs: number): Promise<{
+  visibility: string;
+  painted: boolean;
+  scroll: { x: number; y: number };
+  frame_at_ms: number;
+  viewport: { width: number; height: number; devicePixelRatio: number };
+}> {
+  const read = () => ({
+    visibility: document.visibilityState,
+    painted: document.visibilityState === 'visible',
+    scroll: { x: window.scrollX, y: window.scrollY },
+    frame_at_ms: Date.now(),
+    viewport: {
+      width: window.innerWidth,
+      height: window.innerHeight,
+      devicePixelRatio: window.devicePixelRatio || 1,
+    },
+  });
+  if (document.visibilityState === 'visible') return read();
+  const wait = Number.isFinite(timeoutMs) ? Math.min(Math.max(timeoutMs, 0), 1200) : 0;
+  if (wait === 0) return read();
+  return await new Promise<ReturnType<typeof read>>((resolve) => {
+    let settled = false;
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    const onVisibilityChange = (): void => {
+      if (document.visibilityState === 'visible') finish();
+    };
+    const finish = (): void => {
+      if (settled) return;
+      settled = true;
+      if (timeout !== undefined) clearTimeout(timeout);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      resolve(read());
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    timeout = setTimeout(finish, wait);
   });
 }
 
@@ -121,14 +196,22 @@ function isFrameState(value: unknown): value is ScreenshotFrameState {
   return typeof x === 'number' && Number.isFinite(x) && typeof y === 'number' && Number.isFinite(y);
 }
 
-/** Read the tab's own frame state; `waitMs` of 0 reads the current state without waiting. */
-export async function probeScreenshotFrame(tabId: number, waitMs = 0): Promise<ScreenshotFrameState> {
+function extractViewport(frame: ScreenshotFrameState | undefined): ScreenshotViewport | undefined {
+  const vp = frame?.viewport;
+  if (!vp || typeof vp !== 'object') return undefined;
+  if (typeof vp.width !== 'number' || !Number.isFinite(vp.width) || vp.width <= 0) return undefined;
+  if (typeof vp.height !== 'number' || !Number.isFinite(vp.height) || vp.height <= 0) return undefined;
+  if (typeof vp.devicePixelRatio !== 'number' || !Number.isFinite(vp.devicePixelRatio) || vp.devicePixelRatio <= 0) return undefined;
+  return { width: vp.width, height: vp.height, devicePixelRatio: vp.devicePixelRatio };
+}
+
+async function runFrameInjection(tabId: number, func: (waitMs: number) => Promise<ScreenshotFrameState>, waitMs: number): Promise<ScreenshotFrameState> {
   let injection: chrome.scripting.InjectionResult<unknown> | undefined;
   try {
     [injection] = await chrome.scripting.executeScript({
       target: { tabId },
       world: 'ISOLATED',
-      func: isolatedFrameProbe,
+      func,
       args: [waitMs],
     });
   } catch {
@@ -149,6 +232,15 @@ export async function probeScreenshotFrame(tabId: number, waitMs = 0): Promise<S
   return state;
 }
 
+/** Read the tab's own frame state; `waitMs` of 0 reads the current state without waiting. */
+export async function probeScreenshotFrame(tabId: number, waitMs = 0): Promise<ScreenshotFrameState> {
+  return runFrameInjection(tabId, isolatedFrameProbe, waitMs);
+}
+
+async function waitForVisibleFrame(tabId: number, timeoutMs: number): Promise<ScreenshotFrameState> {
+  return runFrameInjection(tabId, isolatedVisibilityWait, timeoutMs);
+}
+
 function tabNotPaintingError(visibility: string, attempts = 1): ScreenshotError {
   const why = visibility === 'visible'
     ? `the tab did not paint a frame within ${attempts * FRAME_PROBE_WAIT_MS} ms while document.visibilityState stayed "visible"`
@@ -165,8 +257,8 @@ function tabNotPaintingError(visibility: string, attempts = 1): ScreenshotError 
  * to miss one bounded wait while still painting, so it gets a second one before
  * the capture is refused; a hidden tab is refused immediately.
  */
-async function verifiedFrameBeforeCapture(tabId: number): Promise<ScreenshotFrameState> {
-  const first = await probeScreenshotFrame(tabId, FRAME_PROBE_WAIT_MS);
+async function verifiedFrameBeforeCapture(tabId: number, initialFrame?: ScreenshotFrameState): Promise<ScreenshotFrameState> {
+  const first = initialFrame ?? await probeScreenshotFrame(tabId, FRAME_PROBE_WAIT_MS);
   if (first.visibility !== 'visible') throw tabNotPaintingError(first.visibility);
   if (first.painted) return first;
   const second = await probeScreenshotFrame(tabId, FRAME_PROBE_WAIT_MS);
@@ -187,8 +279,45 @@ export const UNCOVER_POSITIONS: ReadonlyArray<{ left: number; top: number }> = [
   { left: 1500, top: 600 },
   { left: 200, top: 200 },
 ];
-const UNCOVER_SETTLE_POLLS = 8;
-const UNCOVER_SETTLE_MS = 150;
+const UNCOVER_SETTLE_TIMEOUT_MS = 1200;
+const UNCOVER_WAIT_SLICE_MS = 150;
+const MAX_UNCOVER_CACHE_ENTRIES = 64;
+const lastGoodUncoverIndex = new Map<number, number>();
+const boundWindowRemovedEvents = new WeakSet<object>();
+
+function ensureWindowRemovedCleanup(): void {
+  const onRemoved =
+    (typeof chrome !== 'undefined' ? chrome.windows?.onRemoved : undefined) ??
+    (typeof browser !== 'undefined' ? browser.windows?.onRemoved : undefined);
+  if (!onRemoved || typeof onRemoved.addListener !== 'function' || boundWindowRemovedEvents.has(onRemoved)) return;
+  boundWindowRemovedEvents.add(onRemoved);
+  onRemoved.addListener((windowId: number) => {
+    lastGoodUncoverIndex.delete(windowId);
+  });
+}
+
+function rememberUncoverIndex(windowId: number, index: number): void {
+  ensureWindowRemovedCleanup();
+  lastGoodUncoverIndex.delete(windowId);
+  lastGoodUncoverIndex.set(windowId, index);
+  while (lastGoodUncoverIndex.size > MAX_UNCOVER_CACHE_ENTRIES) {
+    const oldest = lastGoodUncoverIndex.keys().next().value;
+    if (oldest === undefined) break;
+    lastGoodUncoverIndex.delete(oldest);
+  }
+}
+
+function uncoverOrderForWindow(windowId: number): number[] {
+  const cached = lastGoodUncoverIndex.get(windowId);
+  const order: number[] = [];
+  if (cached !== undefined && cached >= 0 && cached < UNCOVER_POSITIONS.length) {
+    order.push(cached);
+  }
+  for (let i = 0; i < UNCOVER_POSITIONS.length; i += 1) {
+    if (i !== cached) order.push(i);
+  }
+  return order;
+}
 
 /**
  * Runs `work` while an owned Agent Window that Chrome reports as hidden (covered by
@@ -197,9 +326,16 @@ const UNCOVER_SETTLE_MS = 150;
  * operator's windows are untouched, and the original position is always restored.
  * A window that stays hidden at every position fails closed as before.
  */
-async function withUncoveredOwnedWindow<T>(tabId: number, windowId: number, checkCancelled: () => void, elementCapture: boolean, work: () => Promise<T>): Promise<T> {
-  const first = await probeScreenshotFrame(tabId, 0);
-  if (first.visibility === 'visible') return work();
+async function withUncoveredOwnedWindow<T>(
+  tabId: number,
+  windowId: number,
+  checkCancelled: () => void,
+  elementCapture: boolean,
+  initialProbeWaitMs: number,
+  work: (initialFrame?: ScreenshotFrameState) => Promise<T>,
+): Promise<T> {
+  const first = await probeScreenshotFrame(tabId, initialProbeWaitMs);
+  if (first.visibility === 'visible') return work(first);
   const original = await browser.windows.get(windowId);
   // A window sized to fill the display is reported as maximized; it can be moved only as a normal window and is re-maximized afterwards.
   const wasMaximized = original.state === 'maximized';
@@ -215,21 +351,37 @@ async function withUncoveredOwnedWindow<T>(tabId: number, windowId: number, chec
   };
   let moved = false;
   try {
-    for (const position of UNCOVER_POSITIONS) {
+    for (const index of uncoverOrderForWindow(windowId)) {
+      const position = UNCOVER_POSITIONS[index]!;
       checkCancelled();
-      moved = true;
       // Chrome refuses positions that put a large window off the display; try the next one.
       try {
         await browser.windows.update(windowId, wasMaximized ? { state: 'normal', left: position.left, top: position.top } : { left: position.left, top: position.top });
       } catch {
         continue;
       }
-      for (let poll = 0; poll < UNCOVER_SETTLE_POLLS; poll += 1) {
+      moved = true;
+      const deadline = Date.now() + UNCOVER_SETTLE_TIMEOUT_MS;
+      for (;;) {
         checkCancelled();
-        await new Promise<void>((resolve) => setTimeout(resolve, UNCOVER_SETTLE_MS));
-        if ((await probeScreenshotFrame(tabId, 0)).visibility === 'visible') return await work();
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) break;
+        const sliceMs = Math.min(UNCOVER_WAIT_SLICE_MS, remaining);
+        const startedAt = Date.now();
+        const state = await waitForVisibleFrame(tabId, sliceMs);
+        if (state.visibility === 'visible') {
+          rememberUncoverIndex(windowId, index);
+          return await work(undefined);
+        }
+        const elapsed = Date.now() - startedAt;
+        const sleepMs = Math.min(Math.max(0, sliceMs - elapsed), Math.max(0, deadline - Date.now()));
+        if (sleepMs > 0) {
+          await new Promise<void>((resolve) => setTimeout(resolve, sleepMs));
+          checkCancelled();
+        }
       }
     }
+    lastGoodUncoverIndex.delete(windowId);
     throw tabNotPaintingError(first.visibility);
   } finally {
     if (moved) await restore().catch((error: unknown) => console.warn('screenshot: could not restore the Agent Window position', error));
@@ -239,6 +391,15 @@ async function withUncoveredOwnedWindow<T>(tabId: number, windowId: number, chec
 export interface VisibleWindowOptions {
   /** An element rectangle was measured at the current size; un-maximizing would invalidate it. */
   elementCapture?: boolean;
+}
+
+function enqueueOwnedWindow<T>(windowId: number, run: () => Promise<T>): Promise<T> {
+  const previous = uncoverTails.get(windowId) ?? Promise.resolve();
+  const result = previous.then(run, run);
+  const tail = result.then(() => undefined, () => undefined);
+  uncoverTails.set(windowId, tail);
+  void tail.then(() => { if (uncoverTails.get(windowId) === tail) uncoverTails.delete(windowId); });
+  return result;
 }
 
 /**
@@ -255,13 +416,9 @@ export async function runWithVisibleOwnedWindow<T>(
   options: VisibleWindowOptions,
   work: () => Promise<T>,
 ): Promise<T> {
-  const run = () => withUncoveredOwnedWindow(tabId, windowId, checkCancelled, options.elementCapture === true, work);
-  const previous = uncoverTails.get(windowId) ?? Promise.resolve();
-  const result = previous.then(run, run);
-  const tail = result.then(() => undefined, () => undefined);
-  uncoverTails.set(windowId, tail);
-  void tail.then(() => { if (uncoverTails.get(windowId) === tail) uncoverTails.delete(windowId); });
-  return result;
+  return enqueueOwnedWindow(windowId, () =>
+    withUncoveredOwnedWindow(tabId, windowId, checkCancelled, options.elementCapture === true, 0, () => work()),
+  );
 }
 
 const uncoverTails = new Map<number, Promise<void>>();
@@ -300,9 +457,25 @@ export async function captureScreenshot(
   checkCancelled: () => void = () => undefined,
   options: CaptureOptions = {},
 ): Promise<ScreenshotResult> {
+  if (format !== 'jpeg' && format !== 'png') {
+    throw new ScreenshotError('screenshot_format', 'Screenshot format must be jpeg or png.');
+  }
   if (!options.ownedWindow) return captureVerifiedScreenshot(tabId, windowId, rect, format, checkCancelled);
   await requireActiveScreenshotTarget(tabId, windowId);
-  return runWithVisibleOwnedWindow(tabId, windowId, checkCancelled, { elementCapture: rect !== undefined }, () => captureVerifiedScreenshot(tabId, windowId, rect, format, checkCancelled));
+  const queued = uncoverTails.has(windowId);
+  return enqueueOwnedWindow(windowId, () =>
+    withUncoveredOwnedWindow(tabId, windowId, checkCancelled, rect !== undefined, FRAME_PROBE_WAIT_MS, (initialFrame) =>
+      captureVerifiedScreenshot(tabId, windowId, rect, format, checkCancelled, {
+        skipInitialActiveCheck: !queued && initialFrame !== undefined,
+        initialFrame,
+      }),
+    ),
+  );
+}
+
+interface VerifiedCaptureContext {
+  skipInitialActiveCheck?: boolean;
+  initialFrame?: ScreenshotFrameState;
 }
 
 async function captureVerifiedScreenshot(
@@ -311,19 +484,23 @@ async function captureVerifiedScreenshot(
   rect: RectResult | undefined,
   format: ScreenshotFormat,
   checkCancelled: () => void,
+  context: VerifiedCaptureContext = {},
 ): Promise<ScreenshotResult> {
   if (format !== 'jpeg' && format !== 'png') {
     throw new ScreenshotError('screenshot_format', 'Screenshot format must be jpeg or png.');
   }
-  await requireActiveScreenshotTarget(tabId, windowId);
+  if (!context.skipInitialActiveCheck) {
+    await requireActiveScreenshotTarget(tabId, windowId);
+  }
   // captureVisibleTab has no way to report that it re-sent a stale frame: an
   // unoccluded-but-unpainted or hidden tab silently answers with its last
   // painted pixels (usually the top of the page). Prove the tab is painting and
   // pin the scroll offset before spending a capture call on it.
-  const frame = await verifiedFrameBeforeCapture(tabId);
+  const frame = await verifiedFrameBeforeCapture(tabId, context.initialFrame);
   if (frame.visibility !== 'visible' || !frame.painted) throw tabNotPaintingError(frame.visibility);
-  const captureOptions = format === 'jpeg' ? { format: 'jpeg' as const, quality: 82 } : { format: 'png' as const };
+  const captureOptions = format === 'jpeg' ? { format: 'jpeg' as const, quality: CAPTURE_JPEG_QUALITY } : { format: 'png' as const };
   let dataUrl: string;
+  let settled: ScreenshotFrameState;
   try {
     dataUrl = await captureWithReadbackRetry(tabId, windowId, captureOptions, checkCancelled);
     await requireActiveScreenshotTarget(tabId, windowId);
@@ -331,7 +508,7 @@ async function captureVerifiedScreenshot(
     // The frame that was just read is only trustworthy if the viewport did not
     // move underneath it; a scroll between the probe and the capture would
     // return pixels that no longer match the page the caller is looking at.
-    const settled = await probeScreenshotFrame(tabId, 0);
+    settled = await probeScreenshotFrame(tabId, 0);
     if (settled.visibility !== 'visible') throw tabNotPaintingError(settled.visibility);
     if (settled.scroll.x !== frame.scroll.x || settled.scroll.y !== frame.scroll.y) {
       throw new ScreenshotError(
@@ -360,28 +537,86 @@ async function captureVerifiedScreenshot(
     }
     throw error;
   }
-  // Validate the capture payload before touching the page; the bitmap decode
-  // and the viewport probe are independent and run together.
-  const captured = captureDataUrlToBlob(dataUrl);
-  const [source, viewport] = await Promise.all([
-    createImageBitmap(captured),
-    runInIsolatedWorld(tabId, { kind: 'viewport' }) as Promise<{ width: number; height: number; devicePixelRatio: number }>,
-  ]);
+
+  // Validate capture data URL metadata before touching the page or bitmaps.
+  const parsedUrl = parseCaptureDataUrl(dataUrl);
+  let viewport = extractViewport(settled) ?? extractViewport(frame);
+
+  // Zero-canvas, zero-full-decode fast path for uncropped captures: compute
+  // byteLength directly from base64 length and decode only the small header
+  // prefix for PNG IHDR or JPEG SOF, returning raw base64 verbatim when it fits.
+  if (!rect && parsedUrl.format === format && parsedUrl.rawBase64.length < MAX_SCREENSHOT_FRAME_BYTES) {
+    const byteLength = cleanBase64ByteLength(parsedUrl.rawBase64);
+    if (byteLength !== null) {
+      const parsed = parseBase64ImageDimensions(parsedUrl.rawBase64, byteLength, format);
+      if (parsed !== null) {
+        if (!viewport) {
+          viewport = await runInIsolatedWorld(tabId, { kind: 'viewport' }) as ScreenshotViewport;
+        }
+        const directResult: ScreenshotResult = {
+          format,
+          data: parsedUrl.rawBase64,
+          bytes: byteLength,
+          width: parsed.width,
+          height: parsed.height,
+          cropped: false,
+          viewport: { width: viewport.width, height: viewport.height, devicePixelRatio: viewport.devicePixelRatio },
+          source: { width: parsed.width, height: parsed.height },
+          crop: { left: 0, top: 0, width: parsed.width, height: parsed.height },
+          frame,
+          scale: 1,
+          ...(format === 'jpeg' ? { quality: CAPTURE_JPEG_QUALITY / 100 } : {}),
+        };
+        if (serializedSize(directResult) <= MAX_SCREENSHOT_FRAME_BYTES && isBoundedNativeFrame(directResult)) {
+          return directResult;
+        }
+      }
+    }
+  }
+
+  const decodedBytes = decodeBase64Bytes(parsedUrl.rawBase64);
+  const captured = new Blob([decodedBytes], { type: parsedUrl.mimeType });
+  const [source, resolvedViewport] = viewport
+    ? [await createImageBitmap(captured), viewport]
+    : await Promise.all([
+        createImageBitmap(captured),
+        runInIsolatedWorld(tabId, { kind: 'viewport' }) as Promise<ScreenshotViewport>,
+      ]);
   try {
-    const crop = rect ? calculateCrop(rect, viewport, source.width, source.height) : { left: 0, top: 0, width: source.width, height: source.height };
-    for (const scale of SCALE_FACTORS) {
+    const crop = rect
+      ? calculateCrop(rect, resolvedViewport, source.width, source.height)
+      : { left: 0, top: 0, width: source.width, height: source.height };
+    let lastScale = 0;
+    let lastSmallestBytes = 0;
+    for (let scaleIndex = 0; scaleIndex < SCALE_FACTORS.length; scaleIndex += 1) {
+      const scale = SCALE_FACTORS[scaleIndex]!;
+      const isLastScale = scaleIndex === SCALE_FACTORS.length - 1;
+      // When an earlier scale missed by a wide margin, skip intermediate scales
+      // whose area-projected byte size still clearly exceeds the frame budget.
+      if (!isLastScale && lastScale > 0 && lastSmallestBytes > 0) {
+        const projected = lastSmallestBytes * ((scale / lastScale) ** 2) * 0.65;
+        if (projected > TARGET_RAW_BYTES) continue;
+      }
       const targetWidth = Math.max(1, Math.round(crop.width * scale));
       const targetHeight = Math.max(1, Math.round(crop.height * scale));
       const canvas = new OffscreenCanvas(targetWidth, targetHeight);
       const context = canvas.getContext('2d');
       if (!context) continue;
       context.drawImage(source, crop.left, crop.top, crop.width, crop.height, 0, 0, targetWidth, targetHeight);
-      const qualities = format === 'jpeg' ? JPEG_QUALITIES : [undefined];
-      for (const quality of qualities) {
+      let smallestAtScale = Number.POSITIVE_INFINITY;
+      const tryEncode = async (quality: number | undefined): Promise<{ result?: ScreenshotResult; frameBytes?: number }> => {
         const blob = await canvas.convertToBlob(
           format === 'jpeg' ? { type: 'image/jpeg', quality } : { type: 'image/png' },
         );
+        if (typeof blob.size === 'number') {
+          if (blob.size < smallestAtScale) smallestAtScale = blob.size;
+          const estimatedFrameBytes = Math.ceil(blob.size / 3) * 4 + 600;
+          if (estimatedFrameBytes > MAX_SCREENSHOT_FRAME_BYTES) {
+            return { frameBytes: estimatedFrameBytes };
+          }
+        }
         const bytes = new Uint8Array(await blob.arrayBuffer());
+        if (bytes.byteLength < smallestAtScale) smallestAtScale = bytes.byteLength;
         const encoded = bytesToBase64(bytes);
         const result: ScreenshotResult = {
           format,
@@ -390,14 +625,56 @@ async function captureVerifiedScreenshot(
           width: targetWidth,
           height: targetHeight,
           cropped: Boolean(rect),
-          viewport: { width: viewport.width, height: viewport.height, devicePixelRatio: viewport.devicePixelRatio },
+          viewport: { width: resolvedViewport.width, height: resolvedViewport.height, devicePixelRatio: resolvedViewport.devicePixelRatio },
           source: { width: source.width, height: source.height },
           crop: { left: crop.left, top: crop.top, width: crop.width, height: crop.height },
           frame,
           scale,
           ...(quality === undefined ? {} : { quality }),
         };
-        if (serializedSize(result) <= MAX_SCREENSHOT_FRAME_BYTES && isBoundedNativeFrame(result)) return result;
+        const frameBytes = serializedSize(result);
+        if (frameBytes <= MAX_SCREENSHOT_FRAME_BYTES && isBoundedNativeFrame(result)) {
+          return { result, frameBytes };
+        }
+        return { frameBytes };
+      };
+
+      if (format === 'jpeg') {
+        const high = await tryEncode(JPEG_QUALITIES[0]);
+        if (high.result) return high.result;
+        if ((high.frameBytes ?? 0) > MAX_SCREENSHOT_FRAME_BYTES * 2) {
+          // High quality missed by >2x: probe lowest quality first so impossible
+          // scales bail immediately using 0.24's blob.size for area projection.
+          const low = await tryEncode(JPEG_QUALITIES[JPEG_QUALITIES.length - 1]);
+          if (low.result) {
+            let best = low.result;
+            let lo = 1;
+            let hi = JPEG_QUALITIES.length - 2;
+            while (lo <= hi) {
+              const mid = (lo + hi) >> 1;
+              const attempt = await tryEncode(JPEG_QUALITIES[mid]);
+              if (attempt.result) {
+                best = attempt.result;
+                hi = mid - 1;
+              } else {
+                lo = mid + 1;
+              }
+            }
+            return best;
+          }
+        } else {
+          for (let i = 1; i < JPEG_QUALITIES.length; i += 1) {
+            const attempt = await tryEncode(JPEG_QUALITIES[i]);
+            if (attempt.result) return attempt.result;
+          }
+        }
+      } else {
+        const attempt = await tryEncode(undefined);
+        if (attempt.result) return attempt.result;
+      }
+      if (Number.isFinite(smallestAtScale)) {
+        lastScale = scale;
+        lastSmallestBytes = smallestAtScale;
       }
     }
   } finally {
@@ -424,13 +701,17 @@ type ApiCaptureOptions = { format?: 'jpeg' | 'png'; quality?: number };
 async function captureWithReadbackRetry(tabId: number, windowId: number, options: ApiCaptureOptions, checkCancelled: () => void): Promise<string> {
   let readbackRetries = 0;
   let quotaRetries = 0;
+  let attempts = 0;
   let readbackError: unknown;
   for (;;) {
+    const attempt = attempts++;
     try {
-      return await queueCapture(async () => {
+      return await queueCapture(async (waited) => {
         checkCancelled();
-        await requireActiveScreenshotTarget(tabId, windowId);
-        checkCancelled();
+        if (waited || attempt > 0) {
+          await requireActiveScreenshotTarget(tabId, windowId);
+          checkCancelled();
+        }
         try {
           return await (chrome.tabs.captureVisibleTab as (windowId: number, options: ApiCaptureOptions) => Promise<string>)(windowId, options);
         } finally {
@@ -445,6 +726,7 @@ async function captureWithReadbackRetry(tabId: number, windowId: number, options
         const delay = READBACK_RETRY_DELAYS_MS[readbackRetries++];
         if (delay === undefined) throw error;
         await new Promise<void>((resolve) => setTimeout(resolve, delay));
+        checkCancelled();
       } else if (isCaptureQuotaFailure(error)) {
         if (quotaRetries++ >= MAX_QUOTA_RETRIES) {
           if (readbackError) throw readbackError;
@@ -455,6 +737,7 @@ async function captureWithReadbackRetry(tabId: number, windowId: number, options
           );
         }
         await new Promise<void>((resolve) => setTimeout(resolve, QUOTA_RETRY_DELAY_MS));
+        checkCancelled();
       } else {
         throw error;
       }
@@ -483,19 +766,123 @@ export function calculateCrop(rect: RectResult, viewport: { width: number; heigh
   return { left: cropLeft, top: cropTop, width: cropRight - cropLeft, height: cropBottom - cropTop };
 }
 
-function captureDataUrlToBlob(dataUrl: string): Blob {
+interface ParsedCaptureUrl {
+  rawBase64: string;
+  mimeType: 'image/png' | 'image/jpeg';
+  format: ScreenshotFormat;
+}
+
+const CLEAN_BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
+const JPEG_HEADER_INITIAL_BYTES = 4096;
+const JPEG_HEADER_EXPAND_BYTES = 65536;
+
+function parseCaptureDataUrl(dataUrl: string): ParsedCaptureUrl {
   const separator = dataUrl.indexOf(',');
   const metadata = separator >= 0 ? dataUrl.slice(0, separator) : '';
   if (metadata !== 'data:image/png;base64' && metadata !== 'data:image/jpeg;base64') {
     throw new ScreenshotError('screenshot_capture_failed', 'Chrome returned an invalid screenshot data URL.');
   }
+  const isPng = metadata === 'data:image/png;base64';
+  return {
+    rawBase64: dataUrl.slice(separator + 1),
+    mimeType: isPng ? 'image/png' : 'image/jpeg',
+    format: isPng ? 'png' : 'jpeg',
+  };
+}
+
+function cleanBase64ByteLength(rawBase64: string): number | null {
+  const len = rawBase64.length;
+  if (len === 0 || (len & 3) !== 0 || !CLEAN_BASE64_RE.test(rawBase64)) return null;
+  let padding = 0;
+  if (rawBase64.charCodeAt(len - 1) === 0x3d) {
+    padding = rawBase64.charCodeAt(len - 2) === 0x3d ? 2 : 1;
+  }
+  return (len / 4) * 3 - padding;
+}
+
+function decodeBase64Bytes(rawBase64: string): Uint8Array<ArrayBuffer> {
   try {
-    const binary = atob(dataUrl.slice(separator + 1));
+    const binary = atob(rawBase64);
     const bytes = new Uint8Array(binary.length);
     for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
-    return new Blob([bytes], { type: metadata === 'data:image/png;base64' ? 'image/png' : 'image/jpeg' });
+    return bytes;
   } catch {
     throw new ScreenshotError('screenshot_capture_failed', 'Chrome returned an invalid base64 screenshot payload.');
+  }
+}
+
+function decodeBase64Prefix(cleanBase64: string, maxBytes: number): Uint8Array {
+  const charCount = Math.min(cleanBase64.length, Math.ceil(maxBytes / 3) * 4);
+  const binary = atob(charCount === cleanBase64.length ? cleanBase64 : cleanBase64.slice(0, charCount));
+  const bytes = new Uint8Array(binary.length);
+  for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
+  return bytes;
+}
+
+function parsePngDimensions(bytes: Uint8Array): { width: number; height: number } | null {
+  if (bytes.length < 24) return null;
+  if (
+    bytes[0] !== 0x89 || bytes[1] !== 0x50 || bytes[2] !== 0x4e || bytes[3] !== 0x47 ||
+    bytes[4] !== 0x0d || bytes[5] !== 0x0a || bytes[6] !== 0x1a || bytes[7] !== 0x0a
+  ) return null;
+  // IHDR chunk type at bytes 12..15.
+  if (bytes[12] !== 0x49 || bytes[13] !== 0x48 || bytes[14] !== 0x44 || bytes[15] !== 0x52) return null;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const width = view.getUint32(16, false);
+  const height = view.getUint32(20, false);
+  return width > 0 && height > 0 ? { width, height } : null;
+}
+
+type JpegPrefixParseResult =
+  | { status: 'ok'; width: number; height: number }
+  | { status: 'more'; minBytes: number }
+  | { status: 'invalid' };
+
+function parseJpegDimensionsFromPrefix(bytes: Uint8Array): JpegPrefixParseResult {
+  if (bytes.length < 2) return { status: 'more', minBytes: 4 };
+  if (bytes[0] !== 0xff || bytes[1] !== 0xd8) return { status: 'invalid' };
+  let offset = 2;
+  while (offset < bytes.length) {
+    if (bytes[offset] !== 0xff) return { status: 'invalid' };
+    while (offset < bytes.length && bytes[offset] === 0xff) offset += 1;
+    if (offset >= bytes.length) return { status: 'more', minBytes: offset + 16 };
+    const marker = bytes[offset++]!;
+    if (marker === 0xd9 || marker === 0xda) return { status: 'invalid' };
+    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) continue;
+    if (offset + 1 >= bytes.length) return { status: 'more', minBytes: offset + 16 };
+    const length = (bytes[offset]! << 8) | bytes[offset + 1]!;
+    if (length < 2) return { status: 'invalid' };
+    if (offset + length > bytes.length) return { status: 'more', minBytes: offset + length + 64 };
+    // SOF0 (0xC0), SOF1 (0xC1), SOF2 (0xC2).
+    if (marker === 0xc0 || marker === 0xc1 || marker === 0xc2) {
+      if (length < 7) return { status: 'invalid' };
+      const height = (bytes[offset + 3]! << 8) | bytes[offset + 4]!;
+      const width = (bytes[offset + 5]! << 8) | bytes[offset + 6]!;
+      return width > 0 && height > 0 ? { status: 'ok', width, height } : { status: 'invalid' };
+    }
+    offset += length;
+  }
+  return { status: 'more', minBytes: bytes.length + JPEG_HEADER_INITIAL_BYTES };
+}
+
+function parseBase64ImageDimensions(
+  cleanBase64: string,
+  byteLength: number,
+  format: ScreenshotFormat,
+): { width: number; height: number } | null {
+  if (format === 'png') {
+    if (byteLength < 24) return null;
+    // PNG signature (8B) + IHDR length/type (8B) + width/height (8B) = 24 bytes = 32 base64 chars.
+    return parsePngDimensions(decodeBase64Prefix(cleanBase64, 24));
+  }
+  if (byteLength < 4) return null;
+  let limit = Math.min(byteLength, JPEG_HEADER_INITIAL_BYTES);
+  for (;;) {
+    const parsed = parseJpegDimensionsFromPrefix(decodeBase64Prefix(cleanBase64, limit));
+    if (parsed.status === 'ok') return { width: parsed.width, height: parsed.height };
+    if (parsed.status === 'invalid' || limit >= byteLength) return null;
+    const nextStep = limit < JPEG_HEADER_EXPAND_BYTES ? JPEG_HEADER_EXPAND_BYTES : limit * 2;
+    limit = Math.min(byteLength, Math.max(nextStep, parsed.minBytes));
   }
 }
 

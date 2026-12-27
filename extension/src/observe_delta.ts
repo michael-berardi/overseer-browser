@@ -29,15 +29,16 @@ export function computeObserveDelta(
   previous: Map<string, string> | undefined,
   nodes: SnapshotNode[],
 ): { delta: ObserveDelta; next: Map<string, string> } {
+  const boundedNodes = nodes.slice(0, OBSERVE_DELTA_MAX_STORED_REFS);
   const next = new Map<string, string>();
-  for (const node of nodes.slice(0, OBSERVE_DELTA_MAX_STORED_REFS)) {
+  for (const node of boundedNodes) {
     next.set(node.ref, nodeSignature(node));
   }
   const added: SnapshotNode[] = [];
   const changed: SnapshotNode[] = [];
   const removed: string[] = [];
   let unchanged = 0;
-  for (const node of nodes) {
+  for (const node of boundedNodes) {
     const signature = next.get(node.ref);
     if (previous === undefined) {
       if (added.length < OBSERVE_DELTA_MAX_RETURNED_NODES) added.push(node);

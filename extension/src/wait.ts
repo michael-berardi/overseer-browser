@@ -62,6 +62,9 @@ export function parseWaitTarget(params: Record<string, unknown>): WaitTarget {
   if (stableMs !== undefined && (typeof stableMs !== 'number' || !Number.isInteger(stableMs) || stableMs < WAIT_MIN_STABLE_MS || stableMs > WAIT_MAX_STABLE_MS)) {
     invalid(`dom_stable_ms must be an integer between ${WAIT_MIN_STABLE_MS} and ${WAIT_MAX_STABLE_MS}.`);
   }
+  if (stableMs !== undefined && (stableMs as number) > timeoutMs) {
+    invalid(`dom_stable_ms (${stableMs}) cannot exceed timeout_ms (${timeoutMs}).`);
+  }
   const conditionCount = [ready, urlContains !== undefined, text !== undefined, selector !== undefined, stableMs !== undefined]
     .filter(Boolean).length;
   if (conditionCount !== 1) invalid('wait.for requires exactly one condition: ready, url_contains, text, selector, or dom_stable_ms.');

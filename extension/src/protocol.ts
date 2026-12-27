@@ -5,6 +5,11 @@ export const MAX_REQUEST_BYTES = 512 * 1024;
 export const MAX_NATIVE_FRAME_BYTES = 900 * 1024;
 export const MAX_UPLOAD_BYTES = 8 * 1024 * 1024;
 const ASCII_JSON_RE = /^[\x00-\x7F]*$/;
+const SAFE_ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
+const ALLOWED_REQUEST_KEYS: ReadonlySet<string> = new Set([
+  'version', 'kind', 'request_id', 'session_key', 'command', 'params',
+]);
+const TEXT_ENCODER = new TextEncoder();
 
 export const COMMANDS = [
   'health.status', 'sessions.start', 'sessions.stop', 'sessions.list', 'windows.resize',
@@ -137,7 +142,7 @@ export function isUpdateAction(value: unknown): value is UpdateAction {
 
 export function isUpdateStatus(value: unknown): value is NativeUpdateStatus {
   if (!isPlainObject(value) || value.version !== 1 || value.kind !== 'update_status' ||
-      typeof value.request_id !== 'string' || !/^[A-Za-z0-9_.:-]{1,128}$/.test(value.request_id) ||
+      typeof value.request_id !== 'string' || !SAFE_ID_RE.test(value.request_id) ||
       !isPlainObject(value.result)) return false;
   const status = value.result;
   const short = (text: unknown, limit: number): boolean => typeof text === 'string' && text.length <= limit;
@@ -160,9 +165,10 @@ export function isNativeHostError(value: unknown): value is NativeHostError {
 export function parseNativeRequest(value: unknown): { ok: true; request: NativeRequest } | { ok: false; error: ProtocolError } {
   if (!isPlainObject(value)) return invalid('invalid_request', 'Request must be an object.');
   if (value.version !== PROTOCOL_VERSION || value.kind !== 'request') return invalid('unsupported_version', 'Request protocol version or kind is unsupported.');
-  if (typeof value.request_id !== 'string' || value.request_id.length < 1 || value.request_id.length > 128) return invalid('invalid_request_id', 'request_id must be 1–128 characters.');
+  if (Object.keys(value).some((key) => !ALLOWED_REQUEST_KEYS.has(key))) return invalid('invalid_request', 'Request contains unexpected top-level fields.');
+  if (typeof value.request_id !== 'string' || !SAFE_ID_RE.test(value.request_id)) return invalid('invalid_request_id', 'request_id must contain 1–128 safe ASCII characters.');
   if (typeof value.command !== 'string' || value.command.length < 1 || value.command.length > 96) return invalid('invalid_command', 'command must be 1–96 characters.');
-  if (value.session_key !== undefined && (typeof value.session_key !== 'string' || !/^[A-Za-z0-9_.:-]{1,128}$/.test(value.session_key))) return invalid('invalid_session_key', 'session_key must contain 1–128 safe ASCII characters.');
+  if (value.session_key !== undefined && (typeof value.session_key !== 'string' || !SAFE_ID_RE.test(value.session_key))) return invalid('invalid_session_key', 'session_key must contain 1–128 safe ASCII characters.');
   if (value.params !== undefined && !isPlainObject(value.params)) return invalid('invalid_params', 'params must be an object when supplied.');
   if (serializedFrameBytes(value) > MAX_REQUEST_BYTES) return invalid('request_too_large', 'Request exceeds the bounded native message size.');
   return { ok: true, request: { version: 1, kind: 'request', request_id: value.request_id, ...(value.session_key === undefined ? {} : { session_key: value.session_key as string }), command: value.command, params: value.params as Record<string, unknown> | undefined } };
@@ -176,7 +182,7 @@ export function serializedFrameBytes(value: unknown): number {
     // result is already byte-for-byte identical to its UTF-8 representation.
     return ASCII_JSON_RE.test(serialized)
       ? serialized.length
-      : new TextEncoder().encode(serialized).byteLength;
+      : TEXT_ENCODER.encode(serialized).byteLength;
   } catch {
     return Number.POSITIVE_INFINITY;
   }

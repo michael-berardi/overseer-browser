@@ -1,6 +1,25 @@
 import { buildMeetingDetection, getOrCreateMeetingSalt, parseMeetingUrl } from '../src/meeting';
 import type { MeetingDetection } from '../src/protocol';
 
+const FALLBACK_OBSERVER_DEBOUNCE_MS = 500;
+let cachedSalt: string | null = null;
+let saltPromise: Promise<string> | null = null;
+
+async function getMeetingSalt(): Promise<string> {
+  if (cachedSalt !== null) return cachedSalt;
+  saltPromise ??= getOrCreateMeetingSalt({
+    get: (keys) => browser.storage.local.get(keys),
+    set: (values) => browser.storage.local.set(values),
+  }).then((salt) => {
+    cachedSalt = salt;
+    return salt;
+  }, (error) => {
+    saltPromise = null;
+    throw error;
+  });
+  return saltPromise;
+}
+
 export function meetingRouteIdentity(route: { provider: string; identity: string } | null): string {
   return route ? `${route.provider}:${route.identity}` : '';
 }
@@ -10,6 +29,7 @@ export default defineContentScript({
   allFrames: false,
   runAt: 'document_idle',
   async main() {
+    let lastHref = '';
     let lastIdentity = '';
     let checking = false;
     let checkAgain = false;
@@ -30,29 +50,46 @@ export default defineContentScript({
             continue;
           }
           if (routeIdentity === lastIdentity) continue;
-          const salt = await getOrCreateMeetingSalt({
-            get: (keys) => browser.storage.local.get(keys),
-            set: (values) => browser.storage.local.set(values),
-          });
-          const payload = await buildMeetingDetection(route, salt);
-          lastIdentity = routeIdentity;
-          await browser.runtime.sendMessage({ kind: 'meeting_detected_local', payload });
+          try {
+            const salt = await getMeetingSalt();
+            const payload = await buildMeetingDetection(route, salt);
+            await browser.runtime.sendMessage({ kind: 'meeting_detected_local', payload });
+            lastIdentity = routeIdentity;
+          } catch {
+            lastHref = '';
+          }
         } while (checkAgain);
       } finally {
         checking = false;
       }
     };
 
-    const routeChanged = (): void => void checkRoute();
+    const routeChanged = (): void => {
+      const href = location.href;
+      if (href === lastHref) return;
+      lastHref = href;
+      void checkRoute();
+    };
+
+    lastHref = location.href;
     await checkRoute();
     window.addEventListener('popstate', routeChanged);
     window.addEventListener('hashchange', routeChanged);
     window.addEventListener('pageshow', routeChanged);
     const navigationApi = (window as Window & { navigation?: EventTarget }).navigation;
-    navigationApi?.addEventListener('navigatesuccess', routeChanged);
-    const observer = new MutationObserver(routeChanged);
-    observer.observe(document.documentElement, { childList: true, subtree: true });
-    window.setInterval(routeChanged, 15_000);
+    if (navigationApi) {
+      navigationApi.addEventListener('navigatesuccess', routeChanged);
+    } else if (typeof MutationObserver !== 'undefined' && document.documentElement) {
+      let debounceTimer: ReturnType<typeof setTimeout> | undefined;
+      const observer = new MutationObserver(() => {
+        if (location.href === lastHref || debounceTimer !== undefined) return;
+        debounceTimer = setTimeout(() => {
+          debounceTimer = undefined;
+          routeChanged();
+        }, FALLBACK_OBSERVER_DEBOUNCE_MS);
+      });
+      observer.observe(document.documentElement, { childList: true, subtree: true });
+    }
   },
 });
 

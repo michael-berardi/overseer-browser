@@ -19,9 +19,9 @@ describe('update contract wiring', () => {
   });
 
   it('lays out Settings > Updates as toggles plus one version and Check Now row', () => {
-    const app = read('../entrypoints/popup/App.tsx');
+    const app = read('../entrypoints/popup/App.ts');
     const order = ['Install Update', 'Skip This Version', 'Remind Me Later', 'Check for updates automatically',
-      'Install updates automatically', 'Version {update?.current', 'Check Now'].map((text) => app.indexOf(text));
+      'Install updates automatically', 'Version ${update?.current', 'Check Now'].map((text) => app.indexOf(text));
     expect(order.every((index) => index > 0)).toBe(true);
     expect([...order].sort((a, b) => a - b)).toEqual(order);
     const styles = read('../entrypoints/popup/styles.css');

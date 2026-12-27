@@ -177,4 +177,136 @@ describe('meeting session restart state', () => {
     if (!persisted || typeof persisted !== 'object' || !('entries' in persisted)) throw new Error('queue state was not persisted');
     expect(persisted.entries).toEqual([]);
   });
+
+  it('skips redundant storage writes during restore when empty or unchanged', async () => {
+    let state: Record<string, unknown> = {};
+    const set = vi.fn(async (values: Record<string, unknown>) => {
+      state = { ...state, ...values };
+    });
+    const store: MeetingDeduperStore = {
+      get: async (keys) => Object.fromEntries(keys.filter((key) => key in state).map((key) => [key, state[key]])),
+      set,
+    };
+
+    const emptyQueue = new PendingMeetingQueue();
+    const emptyDeduper = new MeetingDeduper();
+    await emptyQueue.restore(store, 1_000);
+    await emptyDeduper.restore(store, 1_000);
+    expect(set).not.toHaveBeenCalled();
+
+    const detection = {
+      version: 1 as const,
+      detection_id: 'det-unchanged',
+      provider: 'google_meet' as const,
+      meeting_key: 'd'.repeat(64),
+      detected_at_ms: 1_000,
+    };
+    emptyQueue.enqueue(detection, 1_000);
+    emptyDeduper.accept(detection, 1_000);
+    await emptyQueue.persist(store, 1_000);
+    await emptyDeduper.persist(store, 1_000);
+    set.mockClear();
+
+    await new PendingMeetingQueue().restore(store, 2_000);
+    await new MeetingDeduper().restore(store, 2_000);
+    expect(set).not.toHaveBeenCalled();
+  });
+
+  it('omits MutationObserver and setInterval when window.navigation exists and caches salt', async () => {
+    vi.resetModules();
+    const navListeners = new Map<string, () => void>();
+    const addEventListener = vi.fn();
+    const setIntervalSpy = vi.fn();
+    const observerSpy = vi.fn();
+    const storageGet = vi.fn(async () => ({ 'overseer.meetingSalt.v1': 'a'.repeat(64) }));
+    const sendMessage = vi.fn(async () => ({ ok: true }));
+    const loc = { href: 'https://meet.google.com/abc-defg-hij' };
+    let capturedScript: { main: () => Promise<void> } | undefined;
+
+    vi.stubGlobal('defineContentScript', (config: { main: () => Promise<void> }) => {
+      capturedScript = config;
+      return config;
+    });
+    vi.stubGlobal('location', loc);
+    vi.stubGlobal('document', { documentElement: {} });
+    vi.stubGlobal('window', {
+      addEventListener,
+      setInterval: setIntervalSpy,
+      navigation: {
+        addEventListener: (name: string, fn: () => void) => navListeners.set(name, fn),
+      },
+    });
+    vi.stubGlobal('MutationObserver', observerSpy);
+    vi.stubGlobal('browser', {
+      storage: { local: { get: storageGet, set: vi.fn(async () => {}) } },
+      runtime: { sendMessage },
+    });
+
+    try {
+      await import('../entrypoints/meeting.content');
+      await capturedScript!.main();
+
+      expect(observerSpy).not.toHaveBeenCalled();
+      expect(setIntervalSpy).not.toHaveBeenCalled();
+      expect(sendMessage).toHaveBeenCalledTimes(1);
+      expect(storageGet).toHaveBeenCalledTimes(1);
+
+      navListeners.get('navigatesuccess')?.();
+      await Promise.resolve();
+      expect(sendMessage).toHaveBeenCalledTimes(1);
+      expect(storageGet).toHaveBeenCalledTimes(1);
+
+      loc.href = 'https://meet.google.com/xyz-uvwx-rst';
+      navListeners.get('navigatesuccess')?.();
+      await vi.waitFor(() => expect(sendMessage).toHaveBeenCalledTimes(2));
+      expect(storageGet).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('retries on next route event after transient sendMessage failure without sticking lastIdentity or lastHref', async () => {
+    vi.resetModules();
+    const navListeners = new Map<string, () => void>();
+    const storageGet = vi.fn(async () => ({ 'overseer.meetingSalt.v1': 'b'.repeat(64) }));
+    const sendMessage = vi.fn()
+      .mockRejectedValueOnce(new Error('Receiving end does not exist'))
+      .mockResolvedValue({ ok: true });
+    const loc = { href: 'https://meet.google.com/abc-defg-hij' };
+    let capturedScript: { main: () => Promise<void> } | undefined;
+
+    vi.stubGlobal('defineContentScript', (config: { main: () => Promise<void> }) => {
+      capturedScript = config;
+      return config;
+    });
+    vi.stubGlobal('location', loc);
+    vi.stubGlobal('document', { documentElement: {} });
+    vi.stubGlobal('window', {
+      addEventListener: vi.fn(),
+      navigation: {
+        addEventListener: (name: string, fn: () => void) => navListeners.set(name, fn),
+      },
+    });
+    vi.stubGlobal('browser', {
+      storage: { local: { get: storageGet, set: vi.fn(async () => {}) } },
+      runtime: { sendMessage },
+    });
+
+    try {
+      await import('../entrypoints/meeting.content');
+      await capturedScript!.main();
+      expect(sendMessage).toHaveBeenCalledTimes(1);
+
+      // Same URL retries cleanly because lastHref was cleared and lastIdentity was not updated.
+      navListeners.get('navigatesuccess')?.();
+      await vi.waitFor(() => expect(sendMessage).toHaveBeenCalledTimes(2));
+
+      // Once sendMessage succeeds, subsequent events on the same route are deduplicated.
+      navListeners.get('navigatesuccess')?.();
+      await Promise.resolve();
+      expect(sendMessage).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });

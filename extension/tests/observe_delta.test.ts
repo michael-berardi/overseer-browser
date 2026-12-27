@@ -57,6 +57,19 @@ describe('observe delta computation', () => {
     const removedHeavy = computeObserveDelta(next, []);
     expect(removedHeavy.delta.removed.length).toBe(OBSERVE_DELTA_MAX_REMOVED_REFS);
   });
+
+  it('does not misclassify nodes beyond OBSERVE_DELTA_MAX_STORED_REFS as changed', () => {
+    const baseline = Array.from({ length: OBSERVE_DELTA_MAX_STORED_REFS }, (_value, index) => node(`osr-${index}`));
+    const { next } = computeObserveDelta(undefined, baseline);
+    // Push one new item to the front so osr-999 falls past index 1000.
+    const shifted = [node('osr-new'), ...baseline];
+    const { delta } = computeObserveDelta(next, shifted);
+    expect(delta.added.map((entry) => entry.ref)).toEqual(['osr-new']);
+    expect(delta.changed).toEqual([]);
+    expect(delta.removed).toEqual([`osr-${OBSERVE_DELTA_MAX_STORED_REFS - 1}`]);
+    expect(delta.unchanged).toBe(OBSERVE_DELTA_MAX_STORED_REFS - 1);
+    expect(delta.total_nodes).toBe(OBSERVE_DELTA_MAX_STORED_REFS + 1);
+  });
 });
 
 describe('observe delta store', () => {

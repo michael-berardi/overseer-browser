@@ -21,23 +21,69 @@ export class SessionRegistry {
   constructor(private readonly releaseHook?: SessionReleaseHook) {}
 
   private manager(key: string): SessionManager {
-    return new SessionManager(this.releaseHook, key, (tabId) => this.assertTabAvailable(key, tabId));
+    return new SessionManager(this.releaseHook, key, (tabId, tab) => this.assertTabAvailable(key, tabId, tab));
   }
 
   private load(): Promise<void> {
-    this.loaded ??= (async () => {
-      const stored = await browser.storage.session.get(null);
-      for (const storageKey of Object.keys(stored)) {
-        const key = storageKey === SESSION_STORAGE_KEY ? 'default'
-          : storageKey.startsWith(SESSION_STORAGE_PREFIX) ? storageKey.slice(SESSION_STORAGE_PREFIX.length) : undefined;
-        if (key === undefined || !SESSION_KEY_PATTERN.test(key)) continue;
-        if (this.managers.size >= MAX_BROWSER_SESSIONS) {
-          throw new SessionError('session_capacity_exceeded', 'Too many stored browser sessions. Stop an existing session before starting another.');
+    if (!this.loaded) {
+      this.loaded = (async () => {
+        const stored = await browser.storage.session.get(null);
+        const candidates: Array<{ storageKey: string; key: string; value: unknown }> = [];
+        for (const storageKey of Object.keys(stored)) {
+          const key = storageKey === SESSION_STORAGE_KEY ? 'default'
+            : storageKey.startsWith(SESSION_STORAGE_PREFIX) ? storageKey.slice(SESSION_STORAGE_PREFIX.length) : undefined;
+          if (key === undefined || !SESSION_KEY_PATTERN.test(key)) continue;
+          candidates.push({ storageKey, key, value: stored[storageKey] });
         }
-        this.managers.set(key, this.manager(key));
-      }
-    })();
+        // Validate and prune dead Agent Windows BEFORE enforcing MAX_BROWSER_SESSIONS
+        // so closed windows cannot permanently deadlock session capacity.
+        const liveKeys = await Promise.all(candidates.map(async ({ storageKey, key, value }) => {
+          if (!value || typeof value !== 'object') {
+            await browser.storage.session.remove(storageKey).catch(() => {});
+            return undefined;
+          }
+          const agentWindowId = (value as { agentWindowId?: unknown }).agentWindowId;
+          if (agentWindowId === null) return key;
+          if (typeof agentWindowId === 'number' && Number.isInteger(agentWindowId)) {
+            try {
+              await browser.windows.get(agentWindowId);
+              return key;
+            } catch {
+              await browser.storage.session.remove(storageKey).catch(() => {});
+              return undefined;
+            }
+          }
+          await browser.storage.session.remove(storageKey).catch(() => {});
+          return undefined;
+        }));
+        for (const key of liveKeys) {
+          if (key === undefined) continue;
+          if (!this.managers.has(key) && this.managers.size >= MAX_BROWSER_SESSIONS) {
+            throw new SessionError('session_capacity_exceeded', 'Too many stored browser sessions. Stop an existing session before starting another.');
+          }
+          if (!this.managers.has(key)) this.managers.set(key, this.manager(key));
+        }
+      })().catch((error) => {
+        this.loaded = undefined;
+        throw error;
+      });
+    }
     return this.loaded;
+  }
+
+  handleWindowRemoved(windowId: number): Promise<void> {
+    return this.serialize(async () => {
+      await this.load();
+      const evicted: Array<[string, SessionManager]> = [];
+      await Promise.all([...this.managers.entries()].map(async ([key, manager]) => {
+        if (await manager.onWindowRemoved(windowId)) evicted.push([key, manager]);
+      }));
+      for (const [key, manager] of evicted) {
+        if (this.managers.get(key) === manager && !(await manager.list()).length) {
+          this.managers.delete(key);
+        }
+      }
+    });
   }
 
   async get(value?: string): Promise<SessionManager> {
@@ -91,10 +137,12 @@ export class SessionRegistry {
     });
   }
 
-  async assertTabAvailable(key: string, tabId: number): Promise<void> {
-    const tab = await browser.tabs.get(tabId).catch(() => undefined);
+  async assertTabAvailable(key: string, tabId: number, prefetchedTab?: Browser.tabs.Tab): Promise<void> {
     await this.load();
-    const peers = await Promise.all([...this.managers.entries()].filter(([peerKey]) => peerKey !== key).map(async ([, manager]) => {
+    const peerManagers = [...this.managers.entries()].filter(([peerKey]) => peerKey !== key);
+    if (peerManagers.length === 0) return;
+    const tab = prefetchedTab ?? await browser.tabs.get(tabId).catch(() => undefined);
+    const peers = await Promise.all(peerManagers.map(async ([, manager]) => {
       try { return await manager.requireState(); }
       catch (error) {
         if (error instanceof SessionError && error.code === 'session_required') return undefined;

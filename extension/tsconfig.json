@@ -7,7 +7,6 @@
     "strict": true,
     "noUncheckedIndexedAccess": true,
     "noEmit": true,
-    "jsx": "react-jsx",
     "types": ["chrome"],
     "isolatedModules": true,
     "skipLibCheck": true

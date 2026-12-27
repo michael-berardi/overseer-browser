@@ -267,3 +267,124 @@ describe('screenshot freshness', () => {
     });
   });
 });
+
+describe('screenshot probe & uncover optimizations', () => {
+  it('aborts isolatedFrameProbe immediately on mid-probe visibilitychange and reports viewport', async () => {
+    vi.useFakeTimers();
+    try {
+      let capturedFunc: ((waitMs: number) => Promise<ScreenshotFrameState>) | undefined;
+      const query = vi.fn(async () => [{ id: 21, windowId: 7, active: true }]);
+      const executeScript = vi.fn(async (injection: { func?: (waitMs: number) => Promise<ScreenshotFrameState>; args?: unknown[] }) => {
+        capturedFunc = injection.func;
+        return [{ result: { visibility: 'hidden', painted: false, scroll: { x: 0, y: 0 }, frame_at_ms: 1 } }];
+      });
+      vi.stubGlobal('browser', { tabs: { query } });
+      vi.stubGlobal('chrome', { tabs: { captureVisibleTab: vi.fn() }, scripting: { executeScript } });
+
+      await expect(captureScreenshot(21, 7)).rejects.toMatchObject({ code: 'screenshot_tab_not_painting' });
+      expect(capturedFunc).toBeTypeOf('function');
+
+      let visibilityState = 'visible';
+      const listeners = new Set<() => void>();
+      vi.stubGlobal('document', {
+        get visibilityState() { return visibilityState; },
+        addEventListener: (_event: string, fn: () => void) => { listeners.add(fn); },
+        removeEventListener: (_event: string, fn: () => void) => { listeners.delete(fn); },
+      });
+      vi.stubGlobal('window', { scrollX: 12, scrollY: 34, innerWidth: 1024, innerHeight: 768, devicePixelRatio: 2 });
+      vi.stubGlobal('requestAnimationFrame', vi.fn(() => 1));
+
+      const probePromise = capturedFunc!(500);
+      // Occlude the document mid-probe before any rAF fires or the 500ms timer expires.
+      visibilityState = 'hidden';
+      for (const fn of [...listeners]) fn();
+
+      const state = await probePromise;
+      expect(state).toMatchObject({
+        visibility: 'hidden',
+        painted: false,
+        scroll: { x: 12, y: 34 },
+        viewport: { width: 1024, height: 768, devicePixelRatio: 2 },
+      });
+      expect(listeners.size).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('reuses the initial visibility probe and avoids duplicate active checks when owned window is already visible', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(Date.now() + 1000);
+    try {
+    const viewport = { width: 800, height: 600, devicePixelRatio: 1 };
+    const verified = frame({ scroll: { x: 0, y: 0 }, viewport });
+    const query = vi.fn(async () => [{ id: 21, windowId: 7, active: true }]);
+    const captureVisibleTab = vi.fn(async () => TOP_OF_PAGE_JPEG);
+    const executeScript = vi.fn(async () => [{ result: verified }]);
+    vi.stubGlobal('browser', { tabs: { query }, windows: { get: vi.fn(), update: vi.fn() } });
+    vi.stubGlobal('chrome', { tabs: { captureVisibleTab }, scripting: { executeScript } });
+    stubJpegEncoding();
+
+    await captureScreenshot(21, 7, undefined, 'jpeg', () => undefined, { ownedWindow: true });
+
+    // 1 pre-capture probe (reused from uncover check) + 1 post-capture probe = 2 executeScript calls.
+    expect(executeScript).toHaveBeenCalledTimes(2);
+    // 1 pre-capture active check + 1 post-capture active check = 2 tabs.query calls.
+    expect(query).toHaveBeenCalledTimes(2);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('does not call restore when every uncover window update fails', async () => {
+    const hidden = frame({ visibility: 'hidden', painted: false });
+    const query = vi.fn(async () => [{ id: 21, windowId: 91, active: true }]);
+    const get = vi.fn(async () => ({ id: 91, left: 10, top: 20, width: 800, height: 600, state: 'normal' }));
+    const update = vi.fn(async () => { throw new Error('Invalid value for bounds'); });
+    const executeScript = vi.fn(async () => [{ result: hidden }]);
+    vi.stubGlobal('browser', { tabs: { query }, windows: { get, update } });
+    vi.stubGlobal('chrome', { tabs: { captureVisibleTab: vi.fn() }, scripting: { executeScript } });
+
+    await expect(captureScreenshot(21, 91, undefined, 'jpeg', () => undefined, { ownedWindow: true })).rejects.toMatchObject({
+      code: 'screenshot_tab_not_painting',
+    });
+    // Exactly 4 failed uncover moves and ZERO restore call because moved stayed false.
+    expect(update).toHaveBeenCalledTimes(4);
+  });
+
+  it('caches the last working uncover position per windowId and clears it when the window closes', async () => {
+    let pos = { left: 0, top: 0 };
+    const onRemovedListeners: Array<(windowId: number) => void> = [];
+    const verified = frame({ scroll: { x: 0, y: 0 }, viewport: { width: 800, height: 600, devicePixelRatio: 1 } });
+    const hidden = frame({ visibility: 'hidden', painted: false });
+    const query = vi.fn(async () => [{ id: 21, windowId: 92, active: true }]);
+    const get = vi.fn(async () => ({ id: 92, ...pos, width: 800, height: 600, state: 'normal' }));
+    const update = vi.fn(async (_id: number, info: { left?: number; top?: number }) => {
+      if (info.left === 3000 || info.top === 800) throw new Error('Invalid value for bounds');
+      pos = { left: info.left ?? pos.left, top: info.top ?? pos.top };
+      return { id: 92, ...pos };
+    });
+    const executeScript = vi.fn(async () => [{ result: pos.left === 1500 && pos.top === 600 ? verified : hidden }]);
+    vi.stubGlobal('browser', { tabs: { query }, windows: { get, update } });
+    vi.stubGlobal('chrome', {
+      tabs: { captureVisibleTab: vi.fn(async () => TOP_OF_PAGE_JPEG) },
+      scripting: { executeScript },
+      windows: { onRemoved: { addListener: (fn: (windowId: number) => void) => { onRemovedListeners.push(fn); } } },
+    });
+    stubJpegEncoding();
+
+    // First capture discovers index 2 ({1500, 600}) after 2 rejected positions + 1 move + 1 restore = 4 calls.
+    await captureScreenshot(21, 92, undefined, 'jpeg', () => undefined, { ownedWindow: true });
+    expect(update).toHaveBeenCalledTimes(4);
+
+    // Second capture tries cached {1500, 600} FIRST: 1 move + 1 restore = 2 calls!
+    update.mockClear();
+    await captureScreenshot(21, 92, undefined, 'jpeg', () => undefined, { ownedWindow: true });
+    expect(update).toHaveBeenCalledTimes(2);
+    expect(update.mock.calls[0]?.[1]).toEqual({ left: 1500, top: 600 });
+
+    // Closing the window evicts its cached uncover index.
+    for (const listener of onRemovedListeners) listener(92);
+    update.mockClear();
+    await captureScreenshot(21, 92, undefined, 'jpeg', () => undefined, { ownedWindow: true });
+    expect(update.mock.calls[0]?.[1]).toEqual({ left: 3000, top: 200 });
+  });
+});

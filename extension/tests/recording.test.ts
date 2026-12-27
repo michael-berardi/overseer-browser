@@ -77,4 +77,120 @@ describe('recording safety gates', () => {
     await expect(b.recordCommand('start', 'b', 7, {})).rejects.toThrow('wrong_session');
     await first; await b.recordingCleanup();
   });
+
+  it('closes offscreen document on deny, start error, and retention alarm expiry while syncing storage.session', async () => {
+    vi.resetModules();
+    const sessionStore: Record<string, unknown> = {};
+    const sendMessage = vi.fn(async () => ({ phase: 'recording' }));
+    const closeDocument = vi.fn(async () => {});
+    const alarmCreate = vi.fn();
+    const alarmClear = vi.fn(async () => true);
+    vi.stubGlobal('chrome', {
+      runtime: { sendMessage },
+      offscreen: { hasDocument: async () => true, closeDocument },
+      alarms: { create: alarmCreate, clear: alarmClear },
+      storage: {
+        session: {
+          get: async (keys: string[]) => Object.fromEntries(keys.filter((k) => k in sessionStore).map((k) => [k, sessionStore[k]])),
+          set: async (vals: Record<string, unknown>) => Object.assign(sessionStore, vals),
+          remove: async (k: string) => delete sessionStore[k],
+        },
+      },
+      tabCapture: { getMediaStreamId: vi.fn((_: unknown, cb: (id: string) => void) => cb('stream-1')) },
+    });
+    const mod = await import('../src/recording_bridge');
+
+    const p1: any = await mod.recordCommand('start', 's', 7, {});
+    expect(sessionStore[mod.RECORDING_PENDING_STORAGE_KEY]).toBeDefined();
+    expect(alarmCreate).toHaveBeenCalledWith(mod.RECORDING_EXPIRY_ALARM, expect.objectContaining({ when: expect.any(Number) }));
+    await mod.recordingPopup({ kind: 'record_deny', token: p1.token }, async () => true);
+    expect(closeDocument).toHaveBeenCalledTimes(1);
+
+    vi.useFakeTimers();
+    try {
+      const p2: any = await mod.recordCommand('restart', 's', 7, { seconds: 5 });
+      await mod.recordingPopup({ kind: 'record_approve', token: p2.token }, async () => true);
+      closeDocument.mockClear();
+
+      // Early/stale alarm before pending.expires must not wipe the active recording.
+      await mod.handleRecordingAlarm(mod.RECORDING_EXPIRY_ALARM);
+      expect(closeDocument).not.toHaveBeenCalled();
+      expect(sessionStore[mod.RECORDING_PENDING_STORAGE_KEY]).toBeDefined();
+
+      vi.setSystemTime(Date.now() + 5 * 1000 + mod.RETENTION_MS + 1);
+      await mod.handleRecordingAlarm(mod.RECORDING_EXPIRY_ALARM);
+      expect(closeDocument).toHaveBeenCalledTimes(1);
+      expect(sessionStore[mod.RECORDING_PENDING_STORAGE_KEY]).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('awaits async expire() on expired recording so another session can start immediately without stale races', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.resetModules();
+      const sessionStore: Record<string, unknown> = {};
+      const closeDocument = vi.fn(async () => {});
+      const sendMessage = vi.fn(async (msg: { action?: string }) => ({ phase: msg.action === 'start' ? 'recording' : 'stopped' }));
+      vi.stubGlobal('chrome', {
+        runtime: { sendMessage },
+        offscreen: { hasDocument: async () => true, closeDocument },
+        alarms: { create: vi.fn(), clear: vi.fn(async () => true) },
+        storage: {
+          session: {
+            get: async (keys: string[]) => Object.fromEntries(keys.filter((k) => k in sessionStore).map((k) => [k, sessionStore[k]])),
+            set: async (vals: Record<string, unknown>) => Object.assign(sessionStore, vals),
+            remove: async (k: string) => delete sessionStore[k],
+          },
+        },
+        tabCapture: { getMediaStreamId: vi.fn((_: unknown, cb: (id: string) => void) => cb('stream-1')) },
+      });
+      const mod = await import('../src/recording_bridge');
+      const first: any = await mod.recordCommand('start', 'session-a', 7, { seconds: 5 });
+      await mod.recordingPopup({ kind: 'record_approve', token: first.token }, async () => true);
+      vi.setSystemTime(Date.now() + 5 * 1000 + mod.RETENTION_MS + 10);
+
+      const second: any = await mod.recordCommand('start', 'session-b', 8, { seconds: 5 });
+      expect(second.phase).toBe('consent_required');
+      expect(second.session).toBe('session-b');
+      await mod.recordingCleanup();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not close a replacement request offscreen document when a stale record_approve settles', async () => {
+    vi.resetModules();
+    let resolveStart!: (value: { phase: string }) => void;
+    const closeDocument = vi.fn(async () => {});
+    const sendMessage = vi.fn((msg: { action?: string }) => {
+      if (msg.action === 'start') {
+        return new Promise<{ phase: string }>((resolve) => { resolveStart = resolve; });
+      }
+      return Promise.resolve({ phase: 'stopped' });
+    });
+    vi.stubGlobal('chrome', {
+      runtime: { sendMessage },
+      offscreen: { hasDocument: async () => true, closeDocument },
+      alarms: { create: vi.fn(), clear: vi.fn(async () => true) },
+      tabCapture: { getMediaStreamId: vi.fn((_: unknown, cb: (id: string) => void) => cb('stream-1')) },
+    });
+    const mod = await import('../src/recording_bridge');
+    const req1: any = await mod.recordCommand('start', 's', 7, {});
+    const approvePromise = mod.recordingPopup({ kind: 'record_approve', token: req1.token }, async () => true);
+    await vi.waitFor(() => expect(resolveStart).toBeDefined());
+
+    // Cancel and start a replacement request while req1 approval is still awaiting recorderMessage(start).
+    await mod.recordCommand('stop', 's', 7, {});
+    const req2: any = await mod.recordCommand('restart', 's', 7, {});
+    expect(req2.phase).toBe('consent_required');
+    closeDocument.mockClear();
+
+    resolveStart({ phase: 'recording' });
+    await expect(approvePromise).rejects.toThrow('Consent cancelled');
+    expect(closeDocument).not.toHaveBeenCalled();
+    expect((await mod.recordCommand('status', 's', 7, {})).token).toBe(req2.token);
+    await mod.recordingCleanup();
+  });
 });

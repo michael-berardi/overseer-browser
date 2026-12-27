@@ -309,4 +309,44 @@ describe('session ownership', () => {
     update.mockRestore();
     await manager.stop();
   });
+
+  it('refuses to spawn an untracked window when trackAsBorrowed is requested without an existing windowId', async () => {
+    delete sessionStore['overseer.session.v1'];
+    const create = vi.mocked(browser.windows.create);
+    create.mockClear();
+    const manager = new SessionManager();
+    await manager.start(undefined, undefined, { userWindow: true });
+
+    await expect(manager.createTab('https://example.test/', { trackAsBorrowed: true })).rejects.toMatchObject({
+      code: 'window_required',
+    });
+    expect(create).not.toHaveBeenCalled();
+    await manager.stop();
+  });
+
+  it('serializes onWindowRemoved with lifecycle operations and lazily converts missing-window errors into session_required', async () => {
+    delete sessionStore['overseer.session.v1'];
+    let releaseHookResolve!: () => void;
+    const releaseHook = vi.fn(() => new Promise<void>((resolve) => { releaseHookResolve = resolve; }));
+    const manager = new SessionManager(releaseHook);
+    const started = await manager.start();
+
+    // Concurrent onWindowRemoved and start must serialize through serializeLifecycle.
+    const removePromise = manager.onWindowRemoved(started.agentWindowId!);
+    await vi.waitFor(() => expect(releaseHook).toHaveBeenCalledTimes(1));
+    const restartPromise = manager.start();
+    releaseHookResolve();
+    expect(await removePromise).toBe(true);
+    const restarted = await restartPromise;
+    expect(restarted.started).toBe(true);
+    expect(restarted.sessionId).not.toBe(started.sessionId);
+
+    // Simulate window closed before windows.onRemoved fires: createTab lazily calls discardClosedAgentWindow -> session_required.
+    const windowsGet = vi.spyOn(browser.windows, 'get').mockRejectedValueOnce(new Error('No window with id'));
+    const tabsCreate = vi.spyOn(browser.tabs, 'create').mockRejectedValueOnce(new Error('No window with id'));
+    await expect(manager.createTab('https://example.test/')).rejects.toMatchObject({ code: 'session_required' });
+    expect(sessionStore['overseer.session.v1']).toBeUndefined();
+    windowsGet.mockRestore();
+    tabsCreate.mockRestore();
+  });
 });

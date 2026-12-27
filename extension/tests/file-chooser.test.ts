@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { deliverFileChooser, fileChooserCaptured, installFileChooserGuard, runChooserUpload } from '../src/automation';
+import { deliverFileChooser, fileChooserCaptured, installFileChooserGuard, runChooserUpload, waitForFileChooser } from '../src/automation';
 
 // Minimal stand-ins for the page globals these MAIN-world functions touch.
 class FakeInput {
@@ -31,6 +31,7 @@ beforeEach(() => {
 afterEach(() => {
   vi.unstubAllGlobals();
   delete (globalThis as Record<string, unknown>).showOpenFilePicker;
+  delete (globalThis as Record<string, unknown>).frames;
 });
 
 describe('file chooser guard (MAIN world)', () => {
@@ -94,6 +95,51 @@ describe('file chooser guard (MAIN world)', () => {
     expect(installFileChooserGuard('tok-6')).toBe(false);
     deliverFileChooser('tok-6', null);
   });
+
+  it('defines the token property non-enumerably on window and cleans it up on delivery', () => {
+    expect(installFileChooserGuard('tok-nonenum')).toBe(true);
+    expect(Object.keys(globalThis)).not.toContain('tok-nonenum');
+    const desc = Object.getOwnPropertyDescriptor(globalThis, 'tok-nonenum');
+    expect(desc?.enumerable).toBe(false);
+    expect(desc?.configurable).toBe(true);
+    expect(desc?.writable).toBe(true);
+    deliverFileChooser('tok-nonenum', null);
+    expect('tok-nonenum' in globalThis).toBe(false);
+  });
+
+  it('recurses into same-origin child frames and restores child prototypes on delivery', () => {
+    class ChildInput {
+      type = 'file';
+      files: unknown = null;
+      events: string[] = [];
+      nativeOpened = 0;
+      dispatchEvent(event: { type: string }): boolean { this.events.push(event.type); return true; }
+    }
+    const origChildClick = function (this: ChildInput) { this.nativeOpened += 1; };
+    ChildInput.prototype['click' as keyof ChildInput] = origChildClick as never;
+    const childWin = { HTMLInputElement: ChildInput, frames: [] };
+    (globalThis as Record<string, unknown>).frames = [childWin];
+
+    expect(installFileChooserGuard('tok-frame')).toBe(true);
+    const childInput = new ChildInput();
+    (childInput as unknown as { click: () => void }).click();
+    expect(childInput.nativeOpened).toBe(0);
+    expect(fileChooserCaptured('tok-frame')).toBe(true);
+    expect(deliverFileChooser('tok-frame', [file])).toEqual({ ok: true, count: 1 });
+    expect((childInput.files as unknown[]).length).toBe(1);
+    expect(ChildInput.prototype['click' as keyof ChildInput]).toBe(origChildClick);
+  });
+
+  it('waitForFileChooser resolves asynchronously when captured without polling', async () => {
+    expect(installFileChooserGuard('tok-wait')).toBe(true);
+    const pending = waitForFileChooser('tok-wait', 500);
+    setTimeout(() => {
+      const input = new FakeInput();
+      (input as unknown as { click: () => void }).click();
+    }, 10);
+    await expect(pending).resolves.toBe(true);
+    expect(deliverFileChooser('tok-wait', [file])).toEqual({ ok: true, count: 1 });
+  });
 });
 
 describe('runChooserUpload (background)', () => {
@@ -111,6 +157,28 @@ describe('runChooserUpload (background)', () => {
     await expect(runChooserUpload(1, 'osr-media', [file], 250)).rejects.toMatchObject({ code: 'chooser_not_opened' });
     expect(calls[0]).toBe('MAIN:installFileChooserGuard');
     expect(calls.at(-1)).toBe('MAIN:deliverFileChooser');
+  });
+
+  it('uses waitForFileChooser in one IPC call when in-page waiter returns boolean', async () => {
+    const calls: string[] = [];
+    const executeScript = vi.fn(async ({ func, world }: { func: { name: string }; world: string }) => {
+      calls.push(`${world}:${func.name}`);
+      if (func.name === 'installFileChooserGuard' || func.name === 'installDialogGuards') return [{ result: true }];
+      if (func.name === 'isolatedAutomation') return [{ result: { ok: true, value: { changed: true } } }];
+      if (func.name === 'waitForFileChooser') return [{ result: true }];
+      if (func.name === 'deliverFileChooser') return [{ result: { ok: true, count: 1 } }];
+      throw new Error(`unexpected call ${func.name}`);
+    });
+    vi.stubGlobal('chrome', { scripting: { executeScript } });
+    vi.stubGlobal('crypto', { randomUUID: () => 'uuid' });
+    await expect(runChooserUpload(1, 'osr-media', [file], 500)).resolves.toEqual({ uploaded: true, count: 1, via: 'chooser' });
+    expect(calls).toEqual([
+      'MAIN:installFileChooserGuard',
+      'MAIN:installDialogGuards',
+      'ISOLATED:isolatedAutomation',
+      'MAIN:waitForFileChooser',
+      'MAIN:deliverFileChooser',
+    ]);
   });
 
   it('refuses an oversized upload before touching the page', async () => {

@@ -237,7 +237,7 @@ describe('native tab borrowing approval', () => {
     expect(executeScript).toHaveBeenLastCalledWith(expect.objectContaining({
       target: { tabId: 99 },
       world: 'MAIN',
-      args: ['console.stop', false, 60_000],
+      args: ['console.stop', false, 60_000, expect.stringMatching(/^overseer\.console:/)],
     }));
   });
 });

@@ -85,4 +85,20 @@ describe('bounded sendBeacon capture', () => {
     run('network.stop', ...args);
     expect(nav.sendBeacon).toBe(original);
   });
+
+  it('stores MAIN-world capture state under a non-enumerable symbol instead of globalThis.__overseerNetworkV1', async () => {
+    const { run, args } = await injectedNetworkFunction();
+    const original = ((..._values: unknown[]) => true) as typeof navigator.sendBeacon;
+    const nav = { sendBeacon: original };
+    vi.stubGlobal('navigator', nav);
+    vi.stubGlobal('location', { href: 'https://example.test/guides' });
+
+    expect(run('network.start', ...args)).toMatchObject({ installed: true });
+    expect('__overseerNetworkV1' in globalThis).toBe(false);
+    expect(Object.keys(globalThis).some((key) => key.includes('overseer'))).toBe(false);
+    expect(Object.getOwnPropertyNames(globalThis).some((key) => key.includes('overseer'))).toBe(false);
+
+    run('network.stop', ...args);
+    expect(nav.sendBeacon).toBe(original);
+  });
 });

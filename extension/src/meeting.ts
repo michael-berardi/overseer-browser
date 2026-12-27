@@ -8,6 +8,8 @@ export const MEETING_DEDUP_MAX_ENTRIES = 128;
 const MEET_CODE = /^[a-z]{3}-[a-z]{4}-[a-z]{3}$/;
 const ZOOM_MEETING_ID = /^[0-9]{6,14}$/;
 const ZOOM_PERSONAL_SLUG = /^[a-z0-9][a-z0-9_-]{1,62}[a-z0-9]$/;
+const TEXT_ENCODER = new TextEncoder();
+
 export interface MeetingRoute {
   provider: Provider;
   identity: string;
@@ -58,7 +60,7 @@ export async function getOrCreateMeetingSalt(store: SaltStore): Promise<string> 
 }
 
 export async function opaqueMeetingKey(salt: string, identity: string): Promise<string> {
-  const data = new TextEncoder().encode(`${salt}\u0000${identity}`);
+  const data = TEXT_ENCODER.encode(`${salt}\u0000${identity}`);
   const digest = await crypto.subtle.digest('SHA-256', data);
   return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, '0')).join('');
 }
@@ -121,15 +123,29 @@ export class PendingMeetingQueue {
     this.pending.clear();
     const values = await store.get([PENDING_MEETINGS_STORAGE_KEY]);
     const candidate = values[PENDING_MEETINGS_STORAGE_KEY];
+    if (candidate === undefined) return;
+    let changed = false;
     if (candidate && typeof candidate === 'object') {
       const state = candidate as Partial<PersistedPendingMeetingsState>;
       if (state.version === 1 && Array.isArray(state.entries)) {
         for (const entry of state.entries) {
-          if (isMeetingDetection(entry)) this.enqueue(entry, now);
+          if (!isMeetingDetection(entry) || entry.detected_at_ms <= now - this.ttlMs) {
+            changed = true;
+            continue;
+          }
+          if (this.pending.has(entry.detection_id) || this.pending.size >= this.maximum) {
+            changed = true;
+          }
+          this.enqueue(entry, now);
         }
+        if (this.pending.size !== state.entries.length) changed = true;
+      } else {
+        changed = true;
       }
+    } else {
+      changed = true;
     }
-    await this.persist(store, now);
+    if (changed) await this.persist(store, now);
   }
 
   async persist(store: MeetingDeduperStore, now = Date.now()): Promise<void> {
@@ -180,10 +196,13 @@ export class MeetingDeduper {
     this.captureActive = false;
     const values = await store.get([MEETING_DEDUP_STORAGE_KEY]);
     const candidate = values[MEETING_DEDUP_STORAGE_KEY];
+    if (candidate === undefined) return;
+    let changed = false;
     if (candidate && typeof candidate === 'object') {
       const state = candidate as Partial<PersistedMeetingDeduperState>;
       if (state.version === 1) {
         if (typeof state.capture_active === 'boolean') this.captureActive = state.capture_active;
+        else changed = true;
         if (Array.isArray(state.entries)) {
           for (const entry of state.entries) {
             if (
@@ -194,17 +213,30 @@ export class MeetingDeduper {
               typeof entry.expires_at_ms !== 'number' ||
               !Number.isFinite(entry.expires_at_ms) ||
               entry.expires_at_ms <= now
-            ) continue;
+            ) {
+              changed = true;
+              continue;
+            }
+            if (this.seen.has(entry.key) || this.seen.size >= this.maximum) {
+              changed = true;
+            }
             if (!this.seen.has(entry.key) && this.seen.size >= this.maximum) {
               const oldest = this.seen.keys().next().value;
               if (oldest !== undefined) this.seen.delete(oldest);
             }
             this.seen.set(entry.key, entry.expires_at_ms);
           }
+          if (this.seen.size !== state.entries.length) changed = true;
+        } else {
+          changed = true;
         }
+      } else {
+        changed = true;
       }
+    } else {
+      changed = true;
     }
-    await this.persist(store, now);
+    if (changed) await this.persist(store, now);
   }
 
   async persist(store: MeetingDeduperStore, now = Date.now()): Promise<void> {

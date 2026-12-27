@@ -95,4 +95,18 @@ describe('scoped site access', () => {
     expect(local.remove).toHaveBeenCalledWith('overseer.automation.origins.v1');
     expect(remove).toHaveBeenCalledWith({ origins: [ALL_URLS_ORIGIN, ...ALL_SITE_ORIGINS] });
   });
+
+  it('handles Chrome rejecting permissions.remove for manifest-required <all_urls> without throwing', async () => {
+    const local = storageArea({
+      'overseer.site.unlimited.v2': true,
+      'overseer.site.origins.v2': ['https://example.test/*'],
+    });
+    const remove = vi.fn(async () => { throw new Error('You cannot remove required permissions.'); });
+    vi.stubGlobal('browser', { storage: { local }, permissions: { remove } });
+
+    await expect(setAllSiteAccess(false)).resolves.toBe(true);
+    await expect(setCurrentOriginAccess('https://example.test/page', false)).resolves.toBe(true);
+    await expect(normalizeSiteAccess()).resolves.toBeUndefined();
+    expect(remove).toHaveBeenCalledTimes(3);
+  });
 });

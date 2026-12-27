@@ -216,4 +216,23 @@ describe('windows.resize clamping', () => {
 
     await expect(manager.resize({ left: 10, top: 10 })).resolves.toMatchObject({ viewport: expect.anything() });
   });
+
+  it('skips executeScript when the Agent Window tab URL is a chrome-extension page', async () => {
+    const stub = installBrowser(MAC_POPUP);
+    stub.windows.create.mockImplementationOnce(async (details: chrome.windows.CreateData) => {
+      outer = { width: details.width ?? 375, height: details.height ?? 812 };
+      return { id: 10, type: details.type, ...outer, tabs: [{ id: 11, windowId: 10, url: 'chrome-extension://test/agent-window.html', active: true }] };
+    });
+    const sendMessage = vi.fn(async (message: { type: string; windowId: number }) =>
+      message.type === 'overseer-agent-window-viewport' && message.windowId === 10
+        ? { width: outer.width - MAC_POPUP.frame.width, height: outer.height - MAC_POPUP.frame.height, devicePixelRatio: 2 }
+        : undefined,
+    );
+    (stub.runtime as Record<string, unknown>).sendMessage = sendMessage;
+
+    const started = await new SessionManager().start(undefined, { width: 375, height: 812 });
+    expect(started.viewport).toEqual({ width: 375, height: 812, devicePixelRatio: 2 });
+    expect(stub.scripting.executeScript).not.toHaveBeenCalled();
+    expect(sendMessage).toHaveBeenCalled();
+  });
 });
