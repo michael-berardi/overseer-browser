@@ -21,23 +21,58 @@ EXTENSION_SOURCE="$ROOT/extension/.output/chrome-mv3"
 say() { printf '%s\n' "$*"; }
 fail() { printf 'overseer-browser: %s\n' "$*" >&2; exit 1; }
 
-
-# Native binaries: the release bundle ships them; a source checkout builds them with Clack.
+# Match the platform names in scripts/build-release.sh.
 platform() {
   p_os="$(uname -s | tr '[:upper:]' '[:lower:]')"
   p_arch="$(uname -m)"
   case "$p_arch" in aarch64) p_arch=arm64 ;; amd64) p_arch=x86_64 ;; esac
   printf '%s-%s\n' "$p_os" "$p_arch"
 }
-resolve_binary() {
-  BINARY="$ROOT/bin/$(platform)/overseer-browser"
-  if [ -x "$BINARY" ]; then return 0; fi
+
+# Download only into the private staging tree. Never unpack the rest of the
+# release over a source checkout or publish an unverified executable.
+download_binary() {
+  local target="$1" release="https://github.com/michael-berardi/overseer-browser/releases"
+  local base="${OVERSEER_BROWSER_BASE_URL:-}" version="${OVERSEER_BROWSER_VERSION:-}"
+  local archive=overseer-browser.tar.gz expected actual
+  if [ -z "$base" ]; then
+    if [ -n "$version" ]; then base="$release/download/v${version#v}"
+    else base="$release/latest/download"; fi
+  fi
+  command -v curl >/dev/null && command -v tar >/dev/null || return 1
+  say "Downloading the prebuilt native binary for $target"
+  curl -fsSL "${base%/}/SHA256SUMS" -o "$STAGE/SHA256SUMS" || return 1
+  expected=$(awk -v f="$archive" '$2 == f || $2 == ("*" f) { print $1 }' "$STAGE/SHA256SUMS") || return 1
+  [ -n "$expected" ] || return 1
+  curl -fsSL "${base%/}/$archive" -o "$STAGE/$archive" || return 1
+  if command -v sha256sum >/dev/null; then
+    actual=$(sha256sum "$STAGE/$archive") || return 1
+  elif command -v shasum >/dev/null; then
+    actual=$(shasum -a 256 "$STAGE/$archive") || return 1
+  else
+    say "Cannot verify the download without sha256sum or shasum" >&2
+    return 1
+  fi
+  [ "${actual%% *}" = "$expected" ] || fail "SHA-256 checksum mismatch for $archive"
+  tar -xzOf "$STAGE/$archive" "bin/$target/overseer-browser" >"$2" 2>/dev/null || return 1
+  [ -s "$2" ] || return 1
+  chmod 700 "$2"
+}
+
+stage_binary() {
+  local target dest="$STAGE/bin/overseer-browser"
+  target=$(platform)
+  if [ -x "$ROOT/bin/$target/overseer-browser" ]; then
+    install -m 700 "$ROOT/bin/$target/overseer-browser" "$dest"
+    return
+  fi
+  if download_binary "$target" "$dest"; then return; fi
   command -v clack >/dev/null 2>&1 ||
-    fail "this bundle has no binary for $(platform) and Clack is not installed to build one (https://github.com/michael-berardi/clack)"
+    fail "could not get a prebuilt binary for $target; check the release or install Clack to build from source (https://github.com/michael-berardi/clack)"
   say "Building the native binary with Clack"
   (cd "$ROOT/clack" && clack build --release --strict .) || fail "clack build failed"
-  BINARY="$ROOT/clack/.clack-out/overseer-browser"
-  [ -x "$BINARY" ] || fail "the build did not produce $BINARY"
+  [ -x "$ROOT/clack/.clack-out/overseer-browser" ] || fail "the build did not produce overseer-browser"
+  install -m 700 "$ROOT/clack/.clack-out/overseer-browser" "$dest"
 }
 
 private_setup() {
@@ -93,11 +128,11 @@ prune_old_runtimes() {
 stage_runtime() {
   mkdir -p "$APP_SUPPORT/runtimes"
   prune_stale_staging
-  resolve_binary
   STAGE="$(mktemp -d "$APP_SUPPORT/runtimes/.stage-XXXXXXXX")"
   trap 'if [ -n "${STAGE:-}" ]; then rm -rf "$STAGE"; fi' EXIT
   mkdir "$STAGE/bin" "$STAGE/extension"
-  install -m 700 "$BINARY" "$STAGE/bin/overseer-browser"
+  stage_binary
+  rm -f "$STAGE/SHA256SUMS" "$STAGE/overseer-browser.tar.gz"
   ln "$STAGE/bin/overseer-browser" "$STAGE/bin/overseer-browser-host"
   [ -f "$EXTENSION_SOURCE/manifest.json" ] || fail "Build the extension first: missing $EXTENSION_SOURCE/manifest.json"
   cp -R "$EXTENSION_SOURCE/." "$STAGE/extension/"
@@ -126,7 +161,7 @@ EOF
 exec "$RUNTIME/bin/overseer-browser" "\$@"
 EOF
   # Files of the earlier Python runtime are no longer referenced.
-  rm -rf "$APP_SUPPORT/native_host" "$APP_SUPPORT/cli"
+  rm -rf "$APP_SUPPORT/native_host" "$CLI_DIR"
   # Never overwrite a file this installer did not write.
   if [ -e "$CLI_LAUNCHER" ] && [ "$(sed -n '2p' "$CLI_LAUNCHER" 2>/dev/null || true)" != "$CLI_MARKER" ]; then
     say "CLI launcher exists and is not managed; preserving it: $CLI_LAUNCHER"
