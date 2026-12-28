@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.13.1 — 2026-12-28
+
+- Rebuild the native CLI and host binaries on Clack 0.10.7 and update documented Clack toolchain references.
+
 ## 0.13.0 — 2026-12-26
 
 - **Zero-dependency popup (-93% bundle size):** replaced React 19 and ReactDOM with vanilla TypeScript DOM, shrinking the popup bundle from 232.7 KB to 17.2 KB raw (71.8 KB to 6.0 KB gzip), removing the unused `modulepreload-polyfill` chunk, integrating the recording consent UI, eliminating 2-second idle polling, fixing WCAG 2.1 AA contrast and long-URL wrapping, and removing stale copy.
