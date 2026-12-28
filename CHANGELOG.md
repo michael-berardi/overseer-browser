@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.13.2 — 2026-12-28
+
+- Rebuild the native CLI and host binaries on Clack 0.10.10 and update documented Clack toolchain references.
+- The Linux source installer downloads the checksum-verified release binary when one is available before it builds with Clack.
+
 ## 0.13.1 — 2026-12-28
 
 - Rebuild the native CLI and host binaries on Clack 0.10.7 and update documented Clack toolchain references.

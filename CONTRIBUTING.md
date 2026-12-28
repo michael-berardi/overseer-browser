@@ -14,7 +14,7 @@ Contributions are welcome when they preserve the local-first, controlled-automat
 
 ## Local setup
 
-The CLI and native host are written in [Clack](https://github.com/michael-berardi/clack) 0.10.7 (`clack/`). Node.js and npm are needed only to build the extension. Use a clean checkout. Do not commit generated output, release archives, credentials, or personal configuration. Generated `.output/` and `chrome-extension/` directories are local staging output and are ignored by Git.
+The CLI and native host are written in [Clack](https://github.com/michael-berardi/clack) 0.10.10 (`clack/`). Node.js and npm are needed only to build the extension. Use a clean checkout. Do not commit generated output, release archives, credentials, or personal configuration. Generated `.output/` and `chrome-extension/` directories are local staging output and are ignored by Git.
 
 ```sh
 npm ci --prefix extension
