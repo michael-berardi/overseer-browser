@@ -10,7 +10,7 @@
   `/Applications/Google Chrome for Testing.app`; set `OVERSEER_BROWSER_CHROME`
   to use another location. The dedicated-browser lifecycle supports macOS and
   Linux.
-- Clack 0.10.11, Node.js and npm only for the source routes below (release
+- Clack 0.10.12, Node.js and npm only for the source routes below (release
   bundles ship the native binary and the built extension).
 - Any Chromium-family browser (Chrome, Edge, Brave, Chromium) if you also want
   to lend tabs from your everyday browser.

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.13.4 — 2026-12-29
+
+- Rebuild the native CLI and host binaries on Clack 0.10.12 and update documented Clack toolchain references.
+
 ## 0.13.3 — 2026-12-29
 
 - Rebuild the native CLI and host binaries on Clack 0.10.11 and update documented Clack toolchain references.
