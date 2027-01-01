@@ -3,7 +3,7 @@
 #   overseer-browser.tar.gz   source bundle WITH the built extension and native binaries (bin/<os>-<arch>)
 #   install.sh                the one-step installer
 #   SHA256SUMS                checksums of the two files above
-# The BUILD machine needs Clack 0.10.12, and Node.js and npm for the browser extension only.
+# The BUILD machine needs Clack 0.10.13, and Node.js and npm for the browser extension only.
 # macOS builds arm64 and x86_64 binaries (signed when OVERSEER_BROWSER_SIGN_IDENTITY is set). Linux binaries
 # built elsewhere are added from OVERSEER_BROWSER_LINUX_BIN_DIR/linux-<arch>/overseer-browser.
 # Usage: scripts/build-release.sh [out-dir]   (run from a clean checkout of the release tag)
