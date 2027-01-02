@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.13.6 — 2027-01-02
+
+- Rebuild the native CLI and host binaries on Clack 0.11.0 and update documented Clack toolchain references.
+
 ## 0.13.5 — 2027-01-01
 
 - Rebuild the native CLI and host binaries on Clack 0.10.13 (fixing borrowed-view use-after-free in `splitn`/`rsplitn` and view-returning calls) and update documented Clack toolchain references.

@@ -1,6 +1,6 @@
 [package]
 name = "overseer-browser"
-version = "0.13.5"
+version = "0.13.6"
 entry = "src/main.cl"
 crate_type = "bin"
 
